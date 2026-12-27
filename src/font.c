@@ -43,6 +43,7 @@ struct entry {
 };
 
 struct ba_fonts {
+    pthread_mutex_t lock;
     ASS_Library *lib;
     FT_Library ft;
     char *default_family, *default_path;
@@ -848,16 +849,26 @@ static hb_bool_t cb_contour_point(hb_font_t *hb, void *data, hb_codepoint_t glyp
     return true;
 }
 
-struct ba_sized *ba_face_sized(struct ba_fonts *f, struct ba_face *face, double size)
+void ba_fonts_lock(struct ba_fonts *f)
 {
-    for (int i = 0; i < face->n_sized; i++) {
-        if (face->sized[i]->size == size)
-            return face->sized[i];
-    }
-    struct ba_sized **grown = realloc(face->sized, (face->n_sized + 1) * sizeof(*grown));
-    if (!grown)
-        return NULL;
-    face->sized = grown;
+    pthread_mutex_lock(&f->lock);
+}
+
+void ba_fonts_unlock(struct ba_fonts *f)
+{
+    pthread_mutex_unlock(&f->lock);
+}
+
+static struct ba_sized *find_sized(struct ba_face *face, double size)
+{
+    struct ba_sized *s = __atomic_load_n(&face->sized, __ATOMIC_ACQUIRE);
+    while (s && s->size != size)
+        s = s->next;
+    return s;
+}
+
+static struct ba_sized *add_sized(struct ba_fonts *f, struct ba_face *face, double size)
+{
     struct ba_sized *s = calloc(1, sizeof(*s));
     if (!s)
         return NULL;
@@ -876,7 +887,21 @@ struct ba_sized *ba_face_sized(struct ba_fonts *f, struct ba_face *face, double 
     hb_font_set_scale(s->hb, (uint64_t) s->ft.x_scale * upem >> 16,
                       (uint64_t) s->ft.y_scale * upem >> 16);
     hb_font_set_ppem(s->hb, s->ft.x_ppem, s->ft.y_ppem);
-    face->sized[face->n_sized++] = s;
+    s->next = face->sized;
+    __atomic_store_n(&face->sized, s, __ATOMIC_RELEASE);
+    return s;
+}
+
+struct ba_sized *ba_face_sized(struct ba_fonts *f, struct ba_face *face, double size)
+{
+    struct ba_sized *s = find_sized(face, size);
+    if (s)
+        return s;
+    ba_fonts_lock(f);
+    s = find_sized(face, size);
+    if (!s)
+        s = add_sized(f, face, size);
+    ba_fonts_unlock(f);
     return s;
 }
 
@@ -952,6 +977,7 @@ struct ba_fonts *ba_fonts_create(ASS_Library *lib, FT_Library ft, const char *fa
     struct ba_fonts *f = calloc(1, sizeof(*f));
     if (!f)
         return NULL;
+    pthread_mutex_init(&f->lock, NULL);
     f->lib = lib;
     f->ft = ft;
     f->default_family = family ? strdup(family) : NULL;
@@ -986,12 +1012,12 @@ struct ba_fonts *ba_fonts_create(ASS_Library *lib, FT_Library ft, const char *fa
 
 static void free_face(struct ba_face *face)
 {
-    for (int i = 0; i < face->n_sized; i++) {
-        hb_font_destroy(face->sized[i]->hb);
-        free(face->sized[i]->metrics);
-        free(face->sized[i]);
+    for (struct ba_sized *s = face->sized, *next; s; s = next) {
+        next = s->next;
+        hb_font_destroy(s->hb);
+        free(s->metrics);
+        free(s);
     }
-    free(face->sized);
     hb_font_destroy(face->hb);
     FT_Done_Face(face->ft);
     free(face);
@@ -1022,5 +1048,6 @@ void ba_fonts_free(struct ba_fonts *f)
     if (f->fc)
         FcConfigDestroy(f->fc);
 #endif
+    pthread_mutex_destroy(&f->lock);
     free(f);
 }

@@ -105,7 +105,9 @@ struct ba_filter {
 };
 
 struct ba_draw {
+    const struct ba_item *items;
     int first, n;
+    bool fresh;
     struct ba_filter filter;
     uint32_t c[4];
     int effect, brk;
@@ -177,6 +179,34 @@ struct ba_settings {
     int overrides;
 };
 
+struct ba_pending {
+    int layer, order, event;
+    int desk, sprite;
+};
+
+struct ba_desk {
+    ASS_Renderer *r;
+    hb_buffer_t *hb;
+    BA_VEC(struct ba_look) looks;
+    BA_VEC(struct ba_cell) cells;
+    BA_VEC(struct ba_drawing) drawings;
+    BA_VEC(struct ba_glyph) glyphs;
+    BA_VEC(struct ba_dline) lines;
+    BA_VEC(uint32_t) text;
+    BA_VEC(int8_t) levels;
+    BA_VEC(uint32_t) bidi;
+    BA_VEC(int) order;
+    BA_VEC(char) breaks;
+    BA_VEC(char) key;
+
+    BA_VEC(struct ba_item) items;
+    BA_VEC(struct ba_draw) draws;
+    BA_VEC(struct ba_sprite) sprites;
+    BA_VEC(struct ba_stroke *) stroke_jobs;
+    BA_VEC(struct ba_lod *) lod_jobs;
+    BA_VEC(struct ba_clip_mask *) clip_jobs;
+};
+
 struct ass_renderer {
     ASS_Library *lib;
     FT_Library ft;
@@ -193,7 +223,7 @@ struct ass_renderer {
     uint32_t frame;
     uint32_t next_id;
 
-    struct ba_map shapes, strokes, lods, shaped, masks, clips, clipped, fonts_by_name, programs;
+    struct ba_map shapes, strokes, lods, shaped, masks, clips, clipped, fonts_by_name, glyph_ids, programs;
     size_t mask_limit, mask_bytes;
     uint32_t shape_limit;
     bool stale, stale_fonts;
@@ -204,20 +234,10 @@ struct ass_renderer {
     int n_scratch;
     int threads, pool_threads;
 
-    hb_buffer_t *hb;
-    BA_VEC(struct ba_look) looks;
-    BA_VEC(struct ba_cell) cells;
-    BA_VEC(struct ba_drawing) drawings;
-    BA_VEC(struct ba_glyph) glyphs;
-    BA_VEC(struct ba_dline) lines;
-    BA_VEC(uint32_t) text;
-    BA_VEC(int8_t) levels;
-    BA_VEC(uint32_t) bidi;
-    BA_VEC(int) order;
-    BA_VEC(char) breaks;
-    BA_VEC(char) key;
+    struct ba_desk *desks;
+    int n_desks;
+    BA_VEC(struct ba_pending) pending;
 
-    BA_VEC(struct ba_item) items;
     BA_VEC(struct ba_draw) draws;
     BA_VEC(struct ba_sprite) sprites;
     BA_VEC(struct ba_stroke *) stroke_jobs;
@@ -245,6 +265,7 @@ struct ass_renderer {
 
 struct ba_eval {
     ASS_Renderer *r;
+    struct ba_desk *desk;
     ASS_Event *event;
     const struct ba_program *prog;
     ASS_Style *style, mixed;
@@ -277,6 +298,11 @@ bool ba_vec_reserve(void *vec, int n, size_t size);
 #define ba_push(vec) (ba_vec_reserve(vec, (vec)->n + 1, sizeof(*(vec)->v)) ? \
                       &(vec)->v[(vec)->n++] : NULL)
 
+static inline uint32_t ba_new_id(ASS_Renderer *r)
+{
+    return __atomic_add_fetch(&r->next_id, 1, __ATOMIC_RELAXED);
+}
+
 static inline int32_t ba_d6(double v)
 {
     return lrint(v * 64);
@@ -302,12 +328,12 @@ static inline void ba_unsteady(struct ba_eval *s)
 }
 
 struct ba_vec ba_layout_res(const ASS_Renderer *r);
-bool ba_eval_event(struct ba_eval *s, ASS_Renderer *r, ASS_Event *event,
+bool ba_eval_event(struct ba_eval *s, struct ba_desk *desk, ASS_Event *event,
                    const struct ba_program *prog);
-bool ba_layout_event(ASS_Renderer *r, struct ba_eval *s);
+bool ba_layout_event(struct ba_eval *s);
 
-struct ba_shape *ba_drawing_shape(ASS_Renderer *r, const char *text, int len);
-struct ba_lod *ba_find_lod(ASS_Renderer *r, uint32_t id, int side,
+struct ba_shape *ba_drawing_shape(struct ba_desk *desk, const char *text, int len);
+struct ba_lod *ba_find_lod(struct ba_desk *desk, uint32_t id, int side,
                            const struct ba_outline *src, double scale);
 void ba_run_jobs(ASS_Renderer *r);
 struct ba_clipped *ba_clip_bitmap(ASS_Renderer *r, const struct ba_bitmap *src, uint64_t id,

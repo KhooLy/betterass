@@ -11,6 +11,7 @@
 #define INDEX_FROM 2048
 #define PROGRAM_LIMIT 20000
 #define KEEP_FRAMES 16
+#define BATCH 8
 
 bool ba_vec_reserve(void *vec, int n, size_t size)
 {
@@ -31,8 +32,10 @@ static struct ba_program *program_of(ASS_Renderer *r, const ASS_Event *event)
     bool fresh;
     struct ba_program **slot = ba_map_get(&r->programs, event->Text, strlen(event->Text),
                                           r->frame, &fresh);
-    if (fresh)
+    if (fresh) {
         *slot = ba_compile(event->Text);
+        ba_map_publish(&r->programs, slot);
+    }
     return slot ? *slot : NULL;
 }
 
@@ -192,31 +195,33 @@ static void check_kept(ASS_Renderer *r)
     r->kept.n = t->n_events;
 }
 
-static bool reuse(ASS_Renderer *r, struct ba_kept *k)
+static bool reuse(struct ba_desk *desk, struct ba_kept *k)
 {
+    ASS_Renderer *r = desk->r;
     if (!k->live || r->now < k->from || r->now >= k->until || k->used + 1 < r->trimmed ||
         r->frame - k->used > KEEP_FRAMES)
         return false;
-    if (!ba_vec_reserve(&r->draws, r->draws.n + k->sprite.n, sizeof(*r->draws.v)))
+    if (!ba_vec_reserve(&desk->draws, desk->draws.n + k->sprite.n, sizeof(*desk->draws.v)))
         return false;
-    struct ba_sprite *sp = ba_push(&r->sprites);
+    struct ba_sprite *sp = ba_push(&desk->sprites);
     if (!sp)
         return false;
     *sp = k->sprite;
-    sp->first = r->draws.n;
+    sp->first = desk->draws.n;
     if (sp->vclip)
         ba_map_touch(sp->vclip, r->frame);
     for (int i = 0; i < sp->n; i++) {
         ba_map_touch(k->draws[i].mask, r->frame);
-        r->draws.v[r->draws.n++] = k->draws[i];
+        desk->draws.v[desk->draws.n++] = k->draws[i];
     }
     k->used = r->frame;
     return true;
 }
 
-static void keep(ASS_Renderer *r, struct ba_kept *k, long long until)
+static void keep(struct ba_desk *desk, struct ba_kept *k, long long until)
 {
-    const struct ba_sprite *sp = &r->sprites.v[r->sprites.n - 1];
+    ASS_Renderer *r = desk->r;
+    const struct ba_sprite *sp = &desk->sprites.v[desk->sprites.n - 1];
     k->live = false;
     if (until <= r->now + 1)
         return;
@@ -228,7 +233,8 @@ static void keep(ASS_Renderer *r, struct ba_kept *k, long long until)
         k->cap = sp->n;
     }
     for (int i = 0; i < sp->n; i++) {
-        k->draws[i] = r->draws.v[sp->first + i];
+        k->draws[i] = desk->draws.v[sp->first + i];
+        k->draws[i].fresh = false;
         if (!k->draws[i].mask)
             return;
     }
@@ -239,8 +245,9 @@ static void keep(ASS_Renderer *r, struct ba_kept *k, long long until)
     k->live = true;
 }
 
-static void draw_event(ASS_Renderer *r, ASS_Event *e)
+static bool draw_event(struct ba_desk *desk, ASS_Event *e)
 {
+    ASS_Renderer *r = desk->r;
     struct ba_kept *k = e - r->track->events < r->kept.n ?
                         &r->kept.v[e - r->track->events] : NULL;
     size_t same = offsetof(ASS_Event, render_priv);
@@ -249,50 +256,101 @@ static void draw_event(ASS_Renderer *r, ASS_Event *e)
         k->live = false;
         k->prog = NULL;
     }
-    if (k && reuse(r, k))
-        return;
+    if (k && reuse(desk, k))
+        return true;
     struct ba_program *prog = k && k->prog ? k->prog : program_of(r, e);
     if (k)
         k->prog = prog;
     struct ba_eval state;
-    if (prog && ba_eval_event(&state, r, e, prog) && ba_layout_event(r, &state) && k)
-        keep(r, k, state.until);
+    if (!prog || !ba_eval_event(&state, desk, e, prog) || !ba_layout_event(&state))
+        return false;
+    if (k)
+        keep(desk, k, state.until);
+    return true;
 }
-
-struct pending {
-    int layer, order, i;
-};
 
 static int cmp_pending(const void *a, const void *b)
 {
-    const struct pending *x = a, *y = b;
+    const struct ba_pending *x = a, *y = b;
     if (x->layer != y->layer)
         return x->layer < y->layer ? -1 : 1;
     if (x->order != y->order)
         return x->order < y->order ? -1 : 1;
-    return x->i - y->i;
+    return x->event - y->event;
 }
+
+static void draw_batch(void *ctx, int batch, int worker)
+{
+    ASS_Renderer *r = ctx;
+    struct ba_desk *desk = &r->desks[worker];
+    int end = (batch + 1) * BATCH < r->pending.n ? (batch + 1) * BATCH : r->pending.n;
+    for (int i = batch * BATCH; i < end; i++) {
+        struct ba_pending *p = &r->pending.v[i];
+        p->desk = worker;
+        p->sprite = draw_event(desk, &r->track->events[p->event]) ? desk->sprites.n - 1 : -1;
+    }
+}
+
+static void gather_sprite(ASS_Renderer *r, const struct ba_pending *p)
+{
+    const struct ba_desk *desk = &r->desks[p->desk];
+    if (p->sprite < 0)
+        return;
+    struct ba_sprite *sp = ba_push(&r->sprites);
+    if (!sp)
+        return;
+    *sp = desk->sprites.v[p->sprite];
+    int from = sp->first;
+    sp->first = r->draws.n;
+    if (!ba_vec_reserve(&r->draws, r->draws.n + sp->n, sizeof(*r->draws.v))) {
+        r->sprites.n--;
+        return;
+    }
+    for (int i = 0; i < sp->n; i++) {
+        struct ba_draw *d = &r->draws.v[r->draws.n++];
+        *d = desk->draws.v[from + i];
+        d->items = desk->items.v + d->first;
+        int *job = d->fresh ? ba_push(&r->mask_jobs) : NULL;
+        if (job)
+            *job = d - r->draws.v;
+    }
+}
+
+#define GATHER(vec) \
+    if (ba_vec_reserve(&r->vec, r->vec.n + desk->vec.n, sizeof(*r->vec.v)) && desk->vec.n) { \
+        memcpy(r->vec.v + r->vec.n, desk->vec.v, desk->vec.n * sizeof(*r->vec.v)); \
+        r->vec.n += desk->vec.n; \
+    }
 
 static void lay_out_frame(ASS_Renderer *r)
 {
     check_kept(r);
     find_overlapping(r, r->now);
-    int n = r->active.n;
-    struct pending *list = malloc(n * sizeof(*list) + 1);
-    if (!list)
+    r->pending.n = 0;
+    if (!ba_vec_reserve(&r->pending, r->active.n, sizeof(*r->pending.v)))
         return;
-    for (int i = 0; i < n; i++) {
+    for (int i = 0; i < r->active.n; i++) {
         const ASS_Event *e = &r->track->events[r->active.v[i]];
-        list[i] = (struct pending) {e->Layer, e->ReadOrder, r->active.v[i]};
+        if (e->Text && e->Style >= 0 && e->Style < r->track->n_styles)
+            r->pending.v[r->pending.n++] = (struct ba_pending) {
+                e->Layer, e->ReadOrder, r->active.v[i], 0, -1,
+            };
     }
-    qsort(list, n, sizeof(*list), cmp_pending);
-    for (int i = 0; i < n; i++) {
-        ASS_Event *e = &r->track->events[list[i].i];
-        if (!e->Text || e->Style < 0 || e->Style >= r->track->n_styles)
-            continue;
-        draw_event(r, e);
+    qsort(r->pending.v, r->pending.n, sizeof(*r->pending.v), cmp_pending);
+    for (int i = 0; i < r->n_desks; i++) {
+        struct ba_desk *desk = &r->desks[i];
+        desk->items.n = desk->draws.n = desk->sprites.n = 0;
+        desk->stroke_jobs.n = desk->lod_jobs.n = desk->clip_jobs.n = 0;
     }
-    free(list);
+    ba_pool_run(r->pool, draw_batch, r, (r->pending.n + BATCH - 1) / BATCH);
+    for (int i = 0; i < r->pending.n; i++)
+        gather_sprite(r, &r->pending.v[i]);
+    for (int i = 0; i < r->n_desks; i++) {
+        const struct ba_desk *desk = &r->desks[i];
+        GATHER(stroke_jobs)
+        GATHER(lod_jobs)
+        GATHER(clip_jobs)
+    }
 }
 
 static struct render_priv *slot_of(ASS_Renderer *r, ASS_Event *event)
@@ -655,6 +713,7 @@ static void trim_caches(ASS_Renderer *r)
     }
     if (r->stale_fonts) {
         ba_map_clear(&r->fonts_by_name);
+        ba_map_clear(&r->glyph_ids);
         r->stale_fonts = false;
         r->config++;
     }
@@ -685,6 +744,19 @@ static void trim_programs(ASS_Renderer *r)
     ba_map_trim(&r->programs, PROGRAM_LIMIT / 2, r->frame);
     for (int i = 0; i < r->kept.n; i++)
         r->kept.v[i].prog = NULL;
+}
+
+static bool grow_maps(ASS_Renderer *r)
+{
+    struct ba_map *maps[] = {
+        &r->shapes, &r->strokes, &r->lods, &r->shaped, &r->masks, &r->clips, &r->clipped,
+        &r->fonts_by_name, &r->glyph_ids, &r->programs,
+    };
+    for (size_t i = 0; i < sizeof(maps) / sizeof(maps[0]); i++) {
+        if (!ba_map_grow(maps[i]))
+            return false;
+    }
+    return true;
 }
 
 static double pixel_aspect(ASS_Renderer *r)
@@ -725,6 +797,14 @@ static bool start_frame(ASS_Renderer *r, ASS_Track *track, long long now)
         r->scratch = s;
         r->n_scratch = r->threads;
     }
+    if (r->n_desks < r->threads) {
+        struct ba_desk *d = realloc(r->desks, r->threads * sizeof(*d));
+        if (!d)
+            return false;
+        r->desks = d;
+        for (; r->n_desks < r->threads; r->n_desks++)
+            d[r->n_desks] = (struct ba_desk) {.r = r, .hb = hb_buffer_create()};
+    }
     r->par = pixel_aspect(r);
     if (r->stateless) {
         r->round++;
@@ -740,12 +820,12 @@ ASS_Image *ass_render_frame(ASS_Renderer *r, ASS_Track *track, long long now, in
     r->frame++;
     trim_caches(r);
     trim_programs(r);
-    if (!start_frame(r, track, now)) {
+    if (!grow_maps(r) || !start_frame(r, track, now)) {
         if (change)
             *change = 2;
         return NULL;
     }
-    r->items.n = r->draws.n = r->sprites.n = 0;
+    r->draws.n = r->sprites.n = 0;
     lay_out_frame(r);
     fix_collisions(r);
     ba_run_jobs(r);
@@ -798,12 +878,23 @@ ASS_Renderer *ass_renderer_init(ASS_Library *lib)
     r->threads = r->pool_threads = 1;
     ass_set_threads(r, cpus < 4 ? cpus : 4);
     ba_mask_maps(r);
-    r->hb = hb_buffer_create();
-    if (FT_Init_FreeType(&r->ft) || !hb_buffer_allocation_successful(r->hb)) {
+    if (FT_Init_FreeType(&r->ft)) {
         ass_renderer_done(r);
         return NULL;
     }
     return r;
+}
+
+static void free_desk(struct ba_desk *d)
+{
+    void *lists[] = {
+        d->looks.v, d->cells.v, d->drawings.v, d->glyphs.v, d->lines.v, d->text.v,
+        d->levels.v, d->bidi.v, d->order.v, d->breaks.v, d->key.v, d->items.v, d->draws.v,
+        d->sprites.v, d->stroke_jobs.v, d->lod_jobs.v, d->clip_jobs.v,
+    };
+    for (size_t i = 0; i < sizeof(lists) / sizeof(lists[0]); i++)
+        free(lists[i]);
+    hb_buffer_destroy(d->hb);
 }
 
 void ass_renderer_done(ASS_Renderer *r)
@@ -817,14 +908,15 @@ void ass_renderer_done(ASS_Renderer *r)
     free(r->scratch);
     struct ba_map *maps[] = {
         &r->masks, &r->clips, &r->clipped, &r->strokes, &r->lods, &r->shapes,
-        &r->shaped, &r->fonts_by_name, &r->programs,
+        &r->shaped, &r->fonts_by_name, &r->glyph_ids, &r->programs,
     };
     for (size_t i = 0; i < sizeof(maps) / sizeof(maps[0]); i++)
-        ba_map_clear(maps[i]);
+        ba_map_free(maps[i]);
+    for (int i = 0; i < r->n_desks; i++)
+        free_desk(&r->desks[i]);
     void *lists[] = {
-        r->looks.v, r->cells.v, r->drawings.v, r->glyphs.v, r->lines.v, r->text.v,
-        r->levels.v, r->bidi.v, r->order.v, r->breaks.v, r->key.v, r->items.v, r->draws.v,
-        r->sprites.v, r->stroke_jobs.v, r->lod_jobs.v, r->mask_jobs.v, r->clip_jobs.v, r->cut_jobs.v,
+        r->desks, r->pending.v, r->draws.v, r->sprites.v,
+        r->stroke_jobs.v, r->lod_jobs.v, r->mask_jobs.v, r->clip_jobs.v, r->cut_jobs.v,
         r->active.v, r->images[0].v, r->images[1].v, r->slots.v, r->solid,
         r->index.order, r->index.max_end, r->kept.v, r->user_style.FontName,
     };
@@ -832,7 +924,6 @@ void ass_renderer_done(ASS_Renderer *r)
         free(lists[i]);
     if (r->fonts)
         ba_fonts_free(r->fonts);
-    hb_buffer_destroy(r->hb);
     if (r->ft)
         FT_Done_FreeType(r->ft);
     free(r);

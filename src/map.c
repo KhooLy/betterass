@@ -3,6 +3,8 @@
 
 #include "map.h"
 
+#define MIN_SLOTS 4096
+
 static uint64_t mix(uint64_t h, uint64_t v)
 {
     h = (h ^ v) * 0x9e3779b97f4a7c15u;
@@ -28,9 +30,23 @@ static char *node_key(const struct ba_map *map, struct ba_node *n)
     return (char *) (n + 1) + map->value_size;
 }
 
-static bool rehash(struct ba_map *map)
+void ba_map_init(struct ba_map *map, size_t value_size, void (*drop)(void *value),
+                 size_t (*size)(const void *value))
 {
-    uint32_t cap = map->cap ? map->cap * 2 : 256;
+    *map = (struct ba_map) {
+        .value_size = (value_size + 15) & ~(size_t) 15, .drop = drop, .size = size,
+    };
+    for (int i = 0; i < BA_MAP_LOCKS; i++)
+        pthread_mutex_init(&map->locks[i], NULL);
+}
+
+bool ba_map_grow(struct ba_map *map)
+{
+    uint32_t cap = map->cap ? map->cap : MIN_SLOTS;
+    while (cap < map->n)
+        cap *= 2;
+    if (cap == map->cap)
+        return true;
     struct ba_node **slots = calloc(cap, sizeof(*slots));
     if (!slots)
         return map->cap;
@@ -48,39 +64,56 @@ static bool rehash(struct ba_map *map)
     return true;
 }
 
+static void *find(struct ba_map *map, uint64_t hash, const void *key, size_t len, uint32_t now)
+{
+    struct ba_node *n = __atomic_load_n(&map->slots[hash & (map->cap - 1)], __ATOMIC_ACQUIRE);
+    for (; n; n = n->next) {
+        if (n->hash == hash && n->len == len && !memcmp(node_key(map, n), key, len)) {
+            ba_map_touch(n + 1, now);
+            return n + 1;
+        }
+    }
+    return NULL;
+}
+
 void *ba_map_get(struct ba_map *map, const void *key, size_t len, uint32_t now,
                  bool *fresh)
 {
     *fresh = false;
     uint64_t hash = hash_bytes(key, len);
-    if (map->cap) {
-        struct ba_node *n = map->slots[hash & (map->cap - 1)];
-        for (; n; n = n->next) {
-            if (n->hash == hash && n->len == len && !memcmp(node_key(map, n), key, len)) {
-                n->used = now;
-                return n + 1;
-            }
-        }
+    void *value = find(map, hash, key, len, now);
+    if (value)
+        return value;
+    pthread_mutex_t *lock = &map->locks[hash % BA_MAP_LOCKS];
+    pthread_mutex_lock(lock);
+    value = find(map, hash, key, len, now);
+    struct ba_node *n = value ? NULL : calloc(1, sizeof(*n) + map->value_size + len);
+    if (!n) {
+        pthread_mutex_unlock(lock);
+        return value;
     }
-    if (map->n >= map->cap && !rehash(map))
-        return NULL;
-    struct ba_node *n = calloc(1, sizeof(*n) + map->value_size + len);
-    if (!n)
-        return NULL;
     n->hash = hash;
     n->len = len;
     n->used = now;
     memcpy(node_key(map, n), key, len);
-    n->next = map->slots[hash & (map->cap - 1)];
-    map->slots[hash & (map->cap - 1)] = n;
-    map->n++;
     *fresh = true;
     return n + 1;
 }
 
+void ba_map_publish(struct ba_map *map, void *value)
+{
+    struct ba_node *n = (struct ba_node *) value - 1, **slot = &map->slots[n->hash & (map->cap - 1)];
+    n->next = *slot;
+    __atomic_store_n(slot, n, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&map->n, 1, __ATOMIC_RELAXED);
+    pthread_mutex_unlock(&map->locks[n->hash % BA_MAP_LOCKS]);
+}
+
 void ba_map_touch(void *value, uint32_t now)
 {
-    ((struct ba_node *) value - 1)->used = now;
+    uint32_t *used = &((struct ba_node *) value - 1)->used;
+    if (__atomic_load_n(used, __ATOMIC_RELAXED) != now)
+        __atomic_store_n(used, now, __ATOMIC_RELAXED);
 }
 
 static size_t weight(const struct ba_map *map, struct ba_node *n)
@@ -154,4 +187,11 @@ void ba_map_clear(struct ba_map *map)
     free(map->slots);
     map->slots = NULL;
     map->n = map->cap = 0;
+}
+
+void ba_map_free(struct ba_map *map)
+{
+    ba_map_clear(map);
+    for (int i = 0; i < BA_MAP_LOCKS; i++)
+        pthread_mutex_destroy(&map->locks[i]);
 }

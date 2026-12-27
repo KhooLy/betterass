@@ -37,17 +37,22 @@ static void update_font(struct ba_eval *s)
         italic = 0;
 
     ASS_Renderer *r = s->r;
-    r->key.n = 0;
-    if (!ba_vec_reserve(&r->key, s->family_len + 8, 1))
+    struct ba_desk *desk = s->desk;
+    desk->key.n = 0;
+    if (!ba_vec_reserve(&desk->key, s->family_len + 8, 1))
         return;
-    memcpy(r->key.v, &bold, 4);
-    memcpy(r->key.v + 4, &italic, 4);
-    memcpy(r->key.v + 8, s->family, s->family_len);
+    memcpy(desk->key.v, &bold, 4);
+    memcpy(desk->key.v + 4, &italic, 4);
+    memcpy(desk->key.v + 8, s->family, s->family_len);
     bool fresh;
-    struct ba_font **slot = ba_map_get(&r->fonts_by_name, r->key.v, s->family_len + 8,
+    struct ba_font **slot = ba_map_get(&r->fonts_by_name, desk->key.v, s->family_len + 8,
                                        r->frame, &fresh);
-    if (fresh)
+    if (fresh) {
+        ba_fonts_lock(r->fonts);
         *slot = ba_font_get(r->fonts, s->family, s->family_len, bold, italic);
+        ba_fonts_unlock(r->fonts);
+        ba_map_publish(&r->fonts_by_name, slot);
+    }
     s->look.font = slot ? *slot : NULL;
 }
 
@@ -453,12 +458,12 @@ static void run_op(struct ba_eval *s, const struct ba_op *op, double k)
 
 static struct ba_cell *add_cell(struct ba_eval *s, uint32_t cp)
 {
-    struct ba_cell *c = ba_push(&s->r->cells);
+    struct ba_cell *c = ba_push(&s->desk->cells);
     if (!c)
         return NULL;
     *c = (struct ba_cell) {
         .cp = cp,
-        .look = s->r->looks.n - 1,
+        .look = s->desk->looks.n - 1,
         .drawing = -1,
         .effect = s->effect,
         .timing = s->timing,
@@ -478,22 +483,22 @@ static bool same_look(const struct ba_look *a, const struct ba_look *b)
 
 static bool add_span(struct ba_eval *s, const struct ba_span *span, int *last_effect)
 {
-    ASS_Renderer *r = s->r;
+    struct ba_desk *desk = s->desk;
     if (!s->look.font)
         return false;
-    struct ba_look *look = ba_push(&r->looks);
+    struct ba_look *look = ba_push(&desk->looks);
     if (!look)
         return false;
     *look = s->look;
-    int first = r->cells.n, effect = s->effect;
+    int first = desk->cells.n, effect = s->effect;
     bool breaks = !first || s->timing || (effect && effect != *last_effect) ||
-                  span->drawing.len || r->cells.v[first - 1].drawing >= 0 ||
+                  span->drawing.len || desk->cells.v[first - 1].drawing >= 0 ||
                   !same_look(look, look - 1);
     if (effect)
         *last_effect = effect;
 
     if (span->drawing.len) {
-        struct ba_drawing *d = ba_push(&r->drawings);
+        struct ba_drawing *d = ba_push(&desk->drawings);
         struct ba_cell *c = d ? add_cell(s, 0xfffc) : NULL;
         if (!c)
             return false;
@@ -503,7 +508,7 @@ static bool add_span(struct ba_eval *s, const struct ba_span *span, int *last_ef
             .scale = s->drawing_scale,
             .pbo = s->pbo,
         };
-        c->drawing = r->drawings.n - 1;
+        c->drawing = desk->drawings.n - 1;
     }
     const uint32_t *cps = s->prog->cps + span->cp;
     for (uint32_t i = 0; i < span->n_cps; i++) {
@@ -511,15 +516,17 @@ static bool add_span(struct ba_eval *s, const struct ba_span *span, int *last_ef
         if (!add_cell(s, cp))
             return false;
     }
-    r->cells.v[first].run_start = breaks;
+    desk->cells.v[first].run_start = breaks;
     return true;
 }
 
-bool ba_eval_event(struct ba_eval *s, ASS_Renderer *r, ASS_Event *event,
+bool ba_eval_event(struct ba_eval *s, struct ba_desk *desk, ASS_Event *event,
                    const struct ba_program *prog)
 {
+    ASS_Renderer *r = desk->r;
     *s = (struct ba_eval) {
         .r = r,
+        .desk = desk,
         .event = event,
         .prog = prog,
         .wrap = r->track->WrapStyle,
@@ -535,7 +542,7 @@ bool ba_eval_event(struct ba_eval *s, ASS_Renderer *r, ASS_Event *event,
     s->alignment = s->style->Alignment;
     s->justify = s->style->Justify;
 
-    r->looks.n = r->cells.n = r->drawings.n = r->glyphs.n = 0;
+    desk->looks.n = desk->cells.n = desk->drawings.n = desk->glyphs.n = 0;
     int last_effect = FX_NONE, anim = -1;
     double k = 1;
     for (uint32_t i = 0; i < prog->n_spans; i++) {
@@ -551,5 +558,5 @@ bool ba_eval_event(struct ba_eval *s, ASS_Renderer *r, ASS_Event *event,
         if ((span->n_cps || span->drawing.len) && !add_span(s, span, &last_effect))
             return false;
     }
-    return r->cells.n > 0;
+    return desk->cells.n > 0;
 }

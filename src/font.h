@@ -30,6 +30,7 @@ struct ba_sized {
     FT_Size_Metrics ft;
     hb_font_t *hb;
     struct ba_metric *metrics;
+    struct ba_sized *next;
 };
 
 struct ba_face {
@@ -39,8 +40,7 @@ struct ba_face {
     double cur_size;
     bool vertical;
     bool fake_italic, fake_bold;
-    struct ba_sized **sized;
-    int n_sized;
+    struct ba_sized *sized;
 };
 
 struct ba_font {
@@ -55,6 +55,8 @@ struct ba_fonts;
 
 struct ba_fonts *ba_fonts_create(ASS_Library *lib, FT_Library ft, const char *family,
                                  const char *path, const char *config, int provider);
+void ba_fonts_lock(struct ba_fonts *fonts);
+void ba_fonts_unlock(struct ba_fonts *fonts);
 void ba_fonts_update(struct ba_fonts *fonts);
 void ba_fonts_free(struct ba_fonts *fonts);
 

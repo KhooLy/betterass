@@ -32,6 +32,7 @@ struct sizing {
 
 struct layout {
     ASS_Renderer *r;
+    struct ba_desk *desk;
     struct ba_eval *s;
     struct ba_cell *cells;
     int n;
@@ -39,6 +40,10 @@ struct layout {
     double height;
     int pad_top, pad_bottom, pad_x;
     double x0, x1, y0, y1;
+};
+
+struct glyph_id {
+    int glyph, face;
 };
 
 struct glyph_key {
@@ -92,7 +97,7 @@ static double margin_y(const struct ba_eval *s, double y, double share)
 
 static struct sizing size_look(struct layout *t, int look)
 {
-    const struct ba_look *l = &t->r->looks.v[look];
+    const struct ba_look *l = &t->desk->looks.v[look];
     const struct ba_eval *s = t->s;
     double size = fabs(l->font_size * s->screen_y);
     struct sizing z = {look, size, l->scale_x, l->scale_y, 1,
@@ -118,7 +123,7 @@ static bool ignorable(uint32_t c)
 
 static int cell_deco(const struct layout *t, const struct ba_cell *c)
 {
-    const struct ba_look *l = &t->r->looks.v[c->look];
+    const struct ba_look *l = &t->desk->looks.v[c->look];
     return l->deco | (l->font->vertical && c->cp >= BA_VERTICAL_FROM ? DECO_ROTATE : 0);
 }
 
@@ -153,19 +158,39 @@ static void find_scripts(struct layout *t)
     }
 }
 
+static void find_glyph(ASS_Renderer *r, struct ba_font *font, struct ba_cell *c)
+{
+    struct {
+        struct ba_font *font;
+        uint64_t cp;
+    } key = {font, c->cp};
+    bool fresh;
+    struct glyph_id *id = ba_map_get(&r->glyph_ids, &key, sizeof(key), r->frame, &fresh);
+    if (!id)
+        return;
+    if (fresh) {
+        ba_fonts_lock(r->fonts);
+        id->glyph = ba_font_glyph(r->fonts, font, c->cp, &id->face);
+        ba_fonts_unlock(r->fonts);
+        ba_map_publish(&r->glyph_ids, id);
+    }
+    c->glyph = id->glyph;
+    c->face = id->face;
+}
+
 static void find_runs(struct layout *t)
 {
     find_scripts(t);
     int run = 0;
     for (int i = 0; i < t->n; i++) {
         struct ba_cell *c = &t->cells[i];
-        const struct ba_look *l = &t->r->looks.v[c->look];
+        const struct ba_look *l = &t->desk->looks.v[c->look];
         c->skip = ignorable(c->cp);
         if (c->drawing < 0 && !c->skip)
-            c->glyph = ba_font_glyph(t->r->fonts, l->font, c->cp, &c->face);
+            find_glyph(t->r, l->font, c);
         if (i) {
             struct ba_cell *p = c - 1;
-            if (l->font != t->r->looks.v[p->look].font || (!c->skip && c->face != p->face) ||
+            if (l->font != t->desk->looks.v[p->look].font || (!c->skip && c->face != p->face) ||
                 c->script != p->script || c->run_start || (!t->whole_text && l->hspacing) ||
                 cell_deco(t, c) != cell_deco(t, p))
                 run++;
@@ -178,42 +203,43 @@ static void find_runs(struct layout *t)
 
 static bool bidi_break(const struct layout *t, int i)
 {
-    return i == t->n - 1 || t->r->bidi.v[i] == FRIBIDI_TYPE_BS ||
+    return i == t->n - 1 || t->desk->bidi.v[i] == FRIBIDI_TYPE_BS ||
            (!t->whole_text && (t->cells[i + 1].run_start ||
-                               t->r->looks.v[t->cells[i].look].hspacing));
+                               t->desk->looks.v[t->cells[i].look].hspacing));
 }
 
 static bool find_levels(struct layout *t)
 {
     ASS_Renderer *r = t->r;
-    if (!ba_vec_reserve(&r->text, t->n, sizeof(*r->text.v)) ||
-        !ba_vec_reserve(&r->levels, t->n, sizeof(*r->levels.v)) ||
-        !ba_vec_reserve(&r->bidi, t->n, sizeof(*r->bidi.v)) ||
-        !ba_vec_reserve(&r->order, t->n, sizeof(*r->order.v)))
+    struct ba_desk *desk = t->desk;
+    if (!ba_vec_reserve(&desk->text, t->n, sizeof(*desk->text.v)) ||
+        !ba_vec_reserve(&desk->levels, t->n, sizeof(*desk->levels.v)) ||
+        !ba_vec_reserve(&desk->bidi, t->n, sizeof(*desk->bidi.v)) ||
+        !ba_vec_reserve(&desk->order, t->n, sizeof(*desk->order.v)))
         return false;
     t->simple_dir = true;
     for (int i = 0; i < t->n; i++) {
-        r->text.v[i] = t->cells[i].cp;
-        r->levels.v[i] = 0;
+        desk->text.v[i] = t->cells[i].cp;
+        desk->levels.v[i] = 0;
         t->simple_dir &= t->cells[i].cp < 0x590;
     }
     if (t->simple_dir)
         return true;
 
     _Static_assert(sizeof(FriBidiCharType) == 4 && sizeof(FriBidiLevel) == 1, "");
-    FriBidiCharType *types = (FriBidiCharType *) r->bidi.v;
-    fribidi_get_bidi_types(r->text.v, t->n, types);
+    FriBidiCharType *types = (FriBidiCharType *) desk->bidi.v;
+    fribidi_get_bidi_types(desk->text.v, t->n, types);
     bool brackets = r->track->parser_priv->features & 1u << ASS_FEATURE_BIDI_BRACKETS;
     FriBidiBracketType *pairs = brackets ? calloc(t->n, sizeof(*pairs)) : NULL;
     if (pairs)
-        fribidi_get_bracket_types(r->text.v, t->n, types, pairs);
+        fribidi_get_bracket_types(desk->text.v, t->n, types, pairs);
     bool ok = true;
     for (int i = 0, from = 0; i < t->n && ok; i++) {
         if (!bidi_break(t, i))
             continue;
         FriBidiParType dir = t->s->encoding == -1 ? FRIBIDI_PAR_ON : FRIBIDI_PAR_LTR;
         ok = fribidi_get_par_embedding_levels_ex(types + from, pairs ? pairs + from : NULL,
-                                                 i - from + 1, &dir, r->levels.v + from);
+                                                 i - from + 1, &dir, desk->levels.v + from);
         from = i + 1;
     }
     free(pairs);
@@ -247,7 +273,7 @@ static hb_language_t script_language(hb_script_t script)
 
 enum { FEAT_VERT = 1, FEAT_LIGA = 2, FEAT_KERN = 4 };
 
-static void shape_run(ASS_Renderer *r, struct shaped *out, const struct shape_key *k,
+static void shape_run(struct ba_desk *desk, struct shaped *out, const struct shape_key *k,
                       const uint32_t *text)
 {
     unsigned vert = !!(k->features & FEAT_VERT), liga = !!(k->features & FEAT_LIGA);
@@ -264,14 +290,14 @@ static void shape_run(ASS_Renderer *r, struct shaped *out, const struct shape_ke
         .script = k->script,
         .language = k->lang,
     };
-    hb_buffer_reset(r->hb);
-    hb_buffer_add_utf32(r->hb, text, k->pre + k->n + k->post, k->pre, k->n);
-    hb_buffer_set_segment_properties(r->hb, &props);
-    hb_shape(k->sized->hb, r->hb, features, 5);
+    hb_buffer_reset(desk->hb);
+    hb_buffer_add_utf32(desk->hb, text, k->pre + k->n + k->post, k->pre, k->n);
+    hb_buffer_set_segment_properties(desk->hb, &props);
+    hb_shape(k->sized->hb, desk->hb, features, 5);
 
     unsigned n;
-    const hb_glyph_info_t *info = hb_buffer_get_glyph_infos(r->hb, &n);
-    const hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(r->hb, NULL);
+    const hb_glyph_info_t *info = hb_buffer_get_glyph_infos(desk->hb, &n);
+    const hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(desk->hb, NULL);
     out->v = malloc(n * sizeof(*out->v));
     out->n = out->v ? n : 0;
     for (int i = 0; i < out->n; i++) {
@@ -291,8 +317,9 @@ static const struct shaped *shaped_run(struct layout *t, int from, int to,
                                        const struct sizing *z)
 {
     ASS_Renderer *r = t->r;
+    struct ba_desk *desk = t->desk;
     const struct ba_cell *c = &t->cells[from];
-    const struct ba_look *l = &r->looks.v[c->look];
+    const struct ba_look *l = &desk->looks.v[c->look];
     int pre = 0, post = 0;
     if (t->whole_text) {
         pre = from < 5 ? from : 5;
@@ -306,7 +333,7 @@ static const struct shaped *shaped_run(struct layout *t, int from, int to,
         .sized = ba_face_sized(r->fonts, l->font->faces[c->face], z->size),
         .lang = lang ? hb_language_from_string(lang, -1) : script_language(c->script),
         .script = c->script,
-        .rtl = r->levels.v[from] & 1,
+        .rtl = desk->levels.v[from] & 1,
         .features = (l->font->vertical ? FEAT_VERT : 0) |
                     (!l->hspacing && r->set.shaper ? FEAT_LIGA : 0) |
                     (r->track->Kerning && r->set.shaper ? FEAT_KERN : 0),
@@ -315,22 +342,27 @@ static const struct shaped *shaped_run(struct layout *t, int from, int to,
     if (!key.sized)
         return NULL;
     size_t bytes = (pre + key.n + post) * sizeof(uint32_t);
-    r->key.n = 0;
-    if (!ba_vec_reserve(&r->key, sizeof(key) + bytes, 1))
+    desk->key.n = 0;
+    if (!ba_vec_reserve(&desk->key, sizeof(key) + bytes, 1))
         return NULL;
-    const uint32_t *text = r->text.v + from - pre;
-    memcpy(r->key.v, &key, sizeof(key));
-    memcpy(r->key.v + sizeof(key), text, bytes);
+    const uint32_t *text = desk->text.v + from - pre;
+    memcpy(desk->key.v, &key, sizeof(key));
+    memcpy(desk->key.v + sizeof(key), text, bytes);
     bool fresh;
-    struct shaped *out = ba_map_get(&r->shaped, r->key.v, sizeof(key) + bytes, r->frame, &fresh);
-    if (fresh)
-        shape_run(r, out, &key, text);
+    struct shaped *out = ba_map_get(&r->shaped, desk->key.v, sizeof(key) + bytes, r->frame, &fresh);
+    if (fresh) {
+        ba_fonts_lock(r->fonts);
+        shape_run(desk, out, &key, text);
+        ba_fonts_unlock(r->fonts);
+        ba_map_publish(&r->shaped, out);
+    }
     return out;
 }
 
 static bool shape_cells(struct layout *t)
 {
     ASS_Renderer *r = t->r;
+    struct ba_desk *desk = t->desk;
     struct sizing z = {.look = -1};
     for (int i = 0; i < t->n; i++)
         t->cells[i].skip = t->cells[i].drawing < 0;
@@ -340,7 +372,7 @@ static bool shape_cells(struct layout *t)
         if (c->drawing >= 0)
             continue;
         while (to < t->n && t->cells[to].run == c->run &&
-               r->levels.v[to] == r->levels.v[from])
+               desk->levels.v[to] == desk->levels.v[from])
             to++;
         if (z.look != c->look)
             z = size_look(t, c->look);
@@ -350,11 +382,11 @@ static bool shape_cells(struct layout *t)
         for (int i = 0; i < run->n; i++) {
             const struct shaped_glyph *g = &run->v[i];
             struct ba_cell *root = c + g->cluster;
-            struct ba_glyph *out = ba_push(&r->glyphs);
+            struct ba_glyph *out = ba_push(&desk->glyphs);
             if (!out)
                 return false;
             if (!root->n)
-                root->first = r->glyphs.n - 1;
+                root->first = desk->glyphs.n - 1;
             root->n++;
             root->skip = false;
             *out = (struct ba_glyph) {
@@ -362,15 +394,18 @@ static bool shape_cells(struct layout *t)
                 .ax = lrint(g->ax * z.sx), .ay = lrint(-g->ay * z.sy),
             };
             struct glyph_key key = {1, g->id, cell_deco(t, root), 0,
-                ba_face_sized(r->fonts, r->looks.v[c->look].font->faces[c->face], z.size)};
+                ba_face_sized(r->fonts, desk->looks.v[c->look].font->faces[c->face], z.size)};
             bool fresh;
             out->shape = ba_map_get(&r->shapes, &key, sizeof(key), r->frame, &fresh);
             if (fresh) {
                 struct ba_shape *s = out->shape;
-                s->id = ++r->next_id;
+                s->id = ba_new_id(r);
+                ba_fonts_lock(r->fonts);
                 s->valid = ba_glyph_outline(key.sized, g->id, r->set.hinting, key.deco,
                                             &s->o, &s->advance);
+                ba_fonts_unlock(r->fonts);
                 s->box = ba_outline_cbox(&s->o);
+                ba_map_publish(&r->shapes, s);
             }
             root->adv_x += out->ax;
             root->adv_y += out->ay;
@@ -379,24 +414,26 @@ static bool shape_cells(struct layout *t)
     return true;
 }
 
-struct ba_shape *ba_drawing_shape(ASS_Renderer *r, const char *text, int len)
+struct ba_shape *ba_drawing_shape(struct ba_desk *desk, const char *text, int len)
 {
-    r->key.n = 0;
-    if (!ba_vec_reserve(&r->key, len + 4, 1))
+    ASS_Renderer *r = desk->r;
+    desk->key.n = 0;
+    if (!ba_vec_reserve(&desk->key, len + 4, 1))
         return NULL;
     uint32_t kind = 2;
-    memcpy(r->key.v, &kind, 4);
-    memcpy(r->key.v + 4, text, len);
+    memcpy(desk->key.v, &kind, 4);
+    memcpy(desk->key.v + 4, text, len);
     bool fresh;
-    struct ba_shape *s = ba_map_get(&r->shapes, r->key.v, len + 4, r->frame, &fresh);
+    struct ba_shape *s = ba_map_get(&r->shapes, desk->key.v, len + 4, r->frame, &fresh);
     if (!fresh)
         return s;
     struct ba_rect box;
-    s->id = ++r->next_id;
+    s->id = ba_new_id(r);
     s->valid = ba_outline_from_drawing(&s->o, &box, text, len);
     s->advance = box.x1 - box.x0;
     s->asc = box.y1 - box.y0;
     s->box = ba_outline_cbox(&s->o);
+    ba_map_publish(&r->shapes, s);
     return s;
 }
 
@@ -409,10 +446,11 @@ static double drawing_unit(int scale)
 static bool measure_drawing(struct layout *t, struct ba_cell *c)
 {
     ASS_Renderer *r = t->r;
-    const struct ba_drawing *d = &r->drawings.v[c->drawing];
-    const struct ba_look *l = &r->looks.v[c->look];
-    struct ba_shape *s = ba_drawing_shape(r, d->text, d->len);
-    struct ba_glyph *g = s ? ba_push(&r->glyphs) : NULL;
+    struct ba_desk *desk = t->desk;
+    const struct ba_drawing *d = &desk->drawings.v[c->drawing];
+    const struct ba_look *l = &desk->looks.v[c->look];
+    struct ba_shape *s = ba_drawing_shape(desk, d->text, d->len);
+    struct ba_glyph *g = s ? ba_push(&desk->glyphs) : NULL;
     if (!g)
         return false;
     double w = drawing_unit(d->scale);
@@ -425,7 +463,7 @@ static bool measure_drawing(struct layout *t, struct ba_cell *c)
     c->x0 = lrint(s->box.x0 * c->sx);
     c->x1 = lrint(s->box.x1 * c->sx);
     c->adv_x = lrint(s->advance * c->sx);
-    c->first = r->glyphs.n - 1;
+    c->first = desk->glyphs.n - 1;
     c->n = 1;
     *g = (struct ba_glyph) {.shape = s, .ax = c->adv_x};
     return true;
@@ -434,10 +472,11 @@ static bool measure_drawing(struct layout *t, struct ba_cell *c)
 static bool measure_cells(struct layout *t)
 {
     ASS_Renderer *r = t->r;
+    struct ba_desk *desk = t->desk;
     struct sizing z = {.look = -1};
     for (int i = 0; i < t->n; i++) {
         struct ba_cell *c = &t->cells[i];
-        const struct ba_look *l = &r->looks.v[c->look];
+        const struct ba_look *l = &desk->looks.v[c->look];
         if (c->drawing >= 0) {
             if (!measure_drawing(t, c))
                 return false;
@@ -454,14 +493,14 @@ static bool measure_cells(struct layout *t)
                 c->desc = lrint(FT_MulFix(-face->ft->descender, sized->ft.y_scale) * z.sy);
             }
             if (c->n) {
-                const struct ba_shape *s = r->glyphs.v[c->first].shape;
+                const struct ba_shape *s = desk->glyphs.v[c->first].shape;
                 c->x0 = lrint(s->box.x0 * z.sx);
                 c->x1 = lrint(s->box.x1 * z.sx);
             }
         }
-        if (i && !l->italic && r->looks.v[c[-1].look].italic) {
+        if (i && !l->italic && desk->looks.v[c[-1].look].italic) {
             struct ba_cell *p = c - 1;
-            while (p > t->cells && p->x0 == p->x1 && r->looks.v[p->look].italic)
+            while (p > t->cells && p->x0 == p->x1 && desk->looks.v[p->look].italic)
                 p--;
             if (p->x1 > p->adv_x)
                 p->adv_x = p->x1;
@@ -481,8 +520,8 @@ static bool measure_cells(struct layout *t)
 static bool can_break(const struct layout *t, int i)
 {
 #ifdef BA_UNIBREAK
-    if (t->r->breaks.n)
-        return t->r->breaks.v[i] == LINEBREAK_ALLOWBREAK;
+    if (t->desk->breaks.n)
+        return t->desk->breaks.v[i] == LINEBREAK_ALLOWBREAK;
 #endif
     return t->cells[i].cp == ' ';
 }
@@ -490,8 +529,8 @@ static bool can_break(const struct layout *t, int i)
 static bool must_break(const struct layout *t, int i)
 {
 #ifdef BA_UNIBREAK
-    if (t->r->breaks.n)
-        return t->r->breaks.v[i] == LINEBREAK_MUSTBREAK;
+    if (t->desk->breaks.n)
+        return t->desk->breaks.v[i] == LINEBREAK_MUSTBREAK;
 #endif
     return t->cells[i].cp == '\n';
 }
@@ -504,12 +543,13 @@ static int32_t span_width(const struct layout *t, int from, int to)
 static void wrap(struct layout *t, double width)
 {
     ASS_Renderer *r = t->r;
-    r->breaks.n = 0;
+    struct ba_desk *desk = t->desk;
+    desk->breaks.n = 0;
 #ifdef BA_UNIBREAK
     if ((r->track->parser_priv->features & 1u << ASS_FEATURE_WRAP_UNICODE) &&
-        ba_vec_reserve(&r->breaks, t->n, 1)) {
-        set_linebreaks_utf32(r->text.v, t->n, r->track->Language, r->breaks.v);
-        r->breaks.n = t->n;
+        ba_vec_reserve(&desk->breaks, t->n, 1)) {
+        set_linebreaks_utf32(desk->text.v, t->n, r->track->Language, desk->breaks.v);
+        desk->breaks.n = t->n;
     }
 #endif
     int start = 0, last = -1;
@@ -617,14 +657,14 @@ static void trim(struct layout *t)
 static bool end_line(struct layout *t, double scale, int asc, int desc,
                      double border_x, double border_y)
 {
-    struct ba_dline *line = ba_push(&t->r->lines);
+    struct ba_dline *line = ba_push(&t->desk->lines);
     if (!line)
         return false;
     line->asc = scale * asc;
     line->desc = scale * desc;
     t->height += line->asc + line->desc;
     t->pad_bottom = t->s->border_y * border_y + 0.5;
-    if (t->r->lines.n == 1)
+    if (t->desk->lines.n == 1)
         t->pad_top = t->pad_bottom;
     int pad = t->s->border_x * border_x + 0.5;
     t->pad_x = pad > t->pad_x ? pad : t->pad_x;
@@ -636,10 +676,10 @@ static bool measure_lines(struct layout *t)
     double scale = 0.5 / 64, border_x = 0, border_y = 0;
     int asc = 0, desc = 0;
     bool empty = true;
-    t->r->lines.n = 0;
+    t->desk->lines.n = 0;
     for (int i = 0; i < t->n; i++) {
         const struct ba_cell *c = &t->cells[i];
-        const struct ba_look *l = &t->r->looks.v[c->look];
+        const struct ba_look *l = &t->desk->looks.v[c->look];
         if (c->brk) {
             if (!end_line(t, scale, asc, desc, border_x, border_y))
                 return false;
@@ -664,7 +704,7 @@ static bool measure_lines(struct layout *t)
     }
     if (!end_line(t, scale, asc, desc, border_x, border_y))
         return false;
-    t->height += (t->r->lines.n - 1) * t->r->set.line_spacing;
+    t->height += (t->desk->lines.n - 1) * t->r->set.line_spacing;
     return true;
 }
 
@@ -675,8 +715,8 @@ static int32_t fill_edge(struct layout *t, int from, int to, double done)
         a++;
     while (a < b && b->skip)
         b--;
-    int32_t x0 = a->x, x1 = b->x + (b->n ? t->r->glyphs.v[b->first].ax : 0);
-    double angle = fmod(t->r->looks.v[t->cells[from].look].frz, 360);
+    int32_t x0 = a->x, x1 = b->x + (b->n ? t->desk->glyphs.v[b->first].ax : 0);
+    double angle = fmod(t->desk->looks.v[t->cells[from].look].frz, 360);
     if (angle > 90 && angle < 270) {
         done = 1 - done;
         for (int i = from; i < to; i++)
@@ -735,15 +775,16 @@ static void karaoke(struct layout *t)
 static bool reorder(struct layout *t)
 {
     ASS_Renderer *r = t->r;
-    int *map = r->order.v;
+    struct ba_desk *desk = t->desk;
+    int *map = desk->order.v;
     for (int i = 0; i < t->n; i++)
         map[i] = i;
     FriBidiParType base = t->s->encoding == -1 ? FRIBIDI_PAR_ON : FRIBIDI_PAR_LTR;
     for (int i = 0, from = 0; !t->simple_dir && i < t->n; i++) {
         if (!bidi_break(t, i) && !t->cells[i + 1].brk)
             continue;
-        if (!fribidi_reorder_line(0, (FriBidiCharType *) r->bidi.v, i - from + 1, from, base,
-                                  r->levels.v, NULL, map))
+        if (!fribidi_reorder_line(0, (FriBidiCharType *) desk->bidi.v, i - from + 1, from, base,
+                                  desk->levels.v, NULL, map))
             return false;
         from = i + 1;
     }
@@ -754,8 +795,8 @@ static bool reorder(struct layout *t)
         struct ba_cell *c = &t->cells[map[i]];
         if (t->cells[i].brk) {
             x = 0;
-            y += ba_d6(r->lines.v[line - 1].desc);
-            y += ba_d6(r->lines.v[line].asc);
+            y += ba_d6(desk->lines.v[line - 1].desc);
+            y += ba_d6(desk->lines.v[line].asc);
             y += ba_d6(r->set.line_spacing);
             line++;
         }
@@ -763,13 +804,13 @@ static bool reorder(struct layout *t)
             continue;
         int32_t gx = x, gy = y;
         for (int k = 0; k < c->n; k++) {
-            struct ba_glyph *g = &r->glyphs.v[c->first + k];
+            struct ba_glyph *g = &desk->glyphs.v[c->first + k];
             g->x = g->ox + gx;
             g->y = g->oy + gy;
             gx += g->ax;
             gy += g->ay;
         }
-        c->x = c->n ? r->glyphs.v[c->first].x : x;
+        c->x = c->n ? desk->glyphs.v[c->first].x : x;
         x += c->adv_x;
         y += c->adv_y;
     }
@@ -813,7 +854,7 @@ static void align(struct layout *t, double room)
             struct ba_cell *c = &t->cells[i];
             c->x += shift;
             for (int k = 0; k < c->n; k++)
-                t->r->glyphs.v[c->first + k].x += shift;
+                t->desk->glyphs.v[c->first + k].x += shift;
         }
     }
 }
@@ -822,7 +863,7 @@ static void find_box(struct layout *t)
 {
     t->x0 = 32000;
     t->x1 = -32000;
-    t->y0 = -t->r->lines.v[0].asc;
+    t->y0 = -t->desk->lines.v[0].asc;
     t->y1 = t->y0 + t->height;
     for (int i = 0; i < t->n; i++) {
         const struct ba_cell *c = &t->cells[i];
@@ -837,8 +878,8 @@ static void shear(struct layout *t)
 {
     int32_t up = 0;
     for (int i = 0; i < t->n; i++) {
-        struct ba_cell *c = &t->cells[t->r->order.v[i]];
-        const struct ba_look *l = &t->r->looks.v[c->look];
+        struct ba_cell *c = &t->cells[t->desk->order.v[i]];
+        const struct ba_look *l = &t->desk->looks.v[c->look];
         if (t->cells[i].brk || (!t->whole_text && t->cells[i].run_start))
             up = 0;
         if (!l->scale_x || !l->scale_y)
@@ -847,7 +888,7 @@ static void shear(struct layout *t)
             continue;
         double fay = l->fay / c->sx * c->sy;
         for (int k = 0; k < c->n; k++) {
-            struct ba_glyph *g = &t->r->glyphs.v[c->first + k];
+            struct ba_glyph *g = &t->desk->glyphs.v[c->first + k];
             g->y += up + fay * g->ox;
             up += fay * g->ax;
         }
@@ -872,8 +913,9 @@ static struct ba_dvec place(const struct layout *t, double left)
 {
     const struct ba_eval *s = t->s;
     const ASS_Renderer *r = t->r;
+    struct ba_desk *desk = t->desk;
     struct ba_dvec d = {0, 0};
-    double asc = r->lines.v[0].asc;
+    double asc = desk->lines.v[0].asc;
     bool fixed = s->evt & EVT_POSITIONED;
     if (fixed) {
         double bx, by;
@@ -1035,16 +1077,16 @@ static void cover(struct bounds *b, double m[3][3], double x0, double y0, double
     }
 }
 
-static bool key_int(ASS_Renderer *r, int32_t v)
+static bool key_int(struct ba_desk *desk, int32_t v)
 {
-    if (!ba_vec_reserve(&r->key, r->key.n + 4, 1))
+    if (!ba_vec_reserve(&desk->key, desk->key.n + 4, 1))
         return false;
-    memcpy(r->key.v + r->key.n, &v, 4);
-    r->key.n += 4;
+    memcpy(desk->key.v + desk->key.n, &v, 4);
+    desk->key.n += 4;
     return true;
 }
 
-static void key_corners(ASS_Renderer *r, double m[3][3], struct ba_rect box, int ox, int oy)
+static void key_corners(struct ba_desk *desk, double m[3][3], struct ba_rect box, int ox, int oy)
 {
     int xs[2] = {box.x0, box.x1}, ys[2] = {box.y0, box.y1};
     for (int i = 0; i < 4; i++) {
@@ -1052,8 +1094,8 @@ static void key_corners(ASS_Renderer *r, double m[3][3], struct ba_rect box, int
         double z = fmax(m[2][0] * x + m[2][1] * y + m[2][2], MIN_Z);
         double px = (m[0][0] * x + m[0][1] * y + m[0][2]) / z - ox;
         double py = (m[1][0] * x + m[1][1] * y + m[1][2]) / z - oy;
-        key_int(r, lrint(fmin(fmax(px, -1e7), 1e7) * 8));
-        key_int(r, lrint(fmin(fmax(py, -1e7), 1e7) * 8));
+        key_int(desk, lrint(fmin(fmax(px, -1e7), 1e7) * 8));
+        key_int(desk, lrint(fmin(fmax(py, -1e7), 1e7) * 8));
     }
 }
 
@@ -1062,6 +1104,7 @@ static struct ba_stroke *find_stroke(const struct layout *t, const struct ba_loo
                                      double m[3][3], double grow[2], int ord[2])
 {
     ASS_Renderer *r = t->r;
+    struct ba_desk *desk = t->desk;
     double bx = 64 * t->s->border_x * l->border_x / c->sx / r->par;
     double by = 64 * t->s->border_y * l->border_y / c->sy;
     grow[0] = bx;
@@ -1085,13 +1128,14 @@ static struct ba_stroke *find_stroke(const struct layout *t, const struct ba_loo
     bool fresh;
     struct ba_stroke *s = ba_map_get(&r->strokes, &key, sizeof(key), r->frame, &fresh);
     if (fresh) {
-        s->id = ++r->next_id;
+        s->id = ba_new_id(r);
         s->src = shape;
         s->sx = ldexp(1, ord[0]);
         s->sy = ldexp(1, ord[1]);
         s->bx = key.bx * STROKE_UNIT;
         s->by = key.by * STROKE_UNIT;
-        struct ba_stroke **job = ba_push(&r->stroke_jobs);
+        ba_map_publish(&r->strokes, s);
+        struct ba_stroke **job = ba_push(&desk->stroke_jobs);
         if (job)
             *job = s;
     }
@@ -1187,7 +1231,8 @@ static bool add_item(struct drawer *d, const struct ba_cell *c, const struct ba_
 {
     struct layout *t = d->t;
     ASS_Renderer *r = t->r;
-    const struct ba_look *l = &r->looks.v[c->look];
+    struct ba_desk *desk = t->desk;
+    const struct ba_look *l = &desk->looks.v[c->look];
     int flags = d->cur->filter.flags;
     struct ba_shape *shape = g->shape;
     bool box = flags & MASK_BOX;
@@ -1220,8 +1265,8 @@ static bool add_item(struct drawer *d, const struct ba_cell *c, const struct ba_
         d->left = fmin(d->left, glyph_left(&it));
 
     int ox = d->cur->x, oy = d->cur->y;
-    key_int(r, shape->id);
-    key_corners(r, it.fill, shape->box, ox, oy);
+    key_int(desk, shape->id);
+    key_corners(desk, it.fill, shape->box, ox, oy);
     double grow[2] = {0, 0};
     if (box) {
         struct sizing z = size_look(t, c->look);
@@ -1239,24 +1284,24 @@ static bool add_item(struct drawer *d, const struct ba_cell *c, const struct ba_
         if (!center_matrix(it.edge, unit, &skip))
             return true;
         slide(it.edge, d->nudge.x, d->nudge.y);
-        key_corners(r, it.edge, unit, ox, oy);
+        key_corners(desk, it.edge, unit, ox, oy);
         cover(&d->box, it.edge, 0, 0, 64, 64);
     } else if (flags & MASK_BORDER) {
         int ord[2];
         it.stroke = find_stroke(t, l, c, shape, it.fill, grow, ord);
         if (it.stroke)
             scale_matrix(it.edge, it.fill, ldexp(1, -ord[0]), ldexp(1, -ord[1]), 0, 0);
-        key_int(r, it.stroke ? it.stroke->id : 0);
+        key_int(desk, it.stroke ? it.stroke->id : 0);
     }
     cover(&d->box, it.fill, shape->box.x0 - grow[0], shape->box.y0 - grow[1],
           shape->box.x1 + grow[0], shape->box.y1 + grow[1]);
     double sigma = fmin(blur_sigma(d->cur->filter.blur_x), blur_sigma(d->cur->filter.blur_y));
-    it.lod = ba_find_lod(r, shape->id, 0, &shape->o, pixel_scale(it.fill, shape->box, sigma));
+    it.lod = ba_find_lod(desk, shape->id, 0, &shape->o, pixel_scale(it.fill, shape->box, sigma));
     for (int k = 0; it.stroke && k < 2; k++) {
         double scale = pixel_scale(it.fill, shape->box, sigma) / fmin(it.stroke->sx, it.stroke->sy);
-        it.edge_lod[k] = ba_find_lod(r, it.stroke->id, k, &it.stroke->o[k], scale);
+        it.edge_lod[k] = ba_find_lod(desk, it.stroke->id, k, &it.stroke->o[k], scale);
     }
-    struct ba_item *slot = ba_push(&r->items);
+    struct ba_item *slot = ba_push(&desk->items);
     if (!slot)
         return false;
     *slot = it;
@@ -1293,44 +1338,44 @@ static bool fit_crop(struct drawer *d)
 static void finish_draw(struct drawer *d)
 {
     ASS_Renderer *r = d->t->r;
+    struct ba_desk *desk = d->t->desk;
     struct ba_draw *w = d->cur;
     if (!w)
         return;
     if (!w->n || !fit_crop(d)) {
-        r->items.n = w->first;
-        r->draws.n--;
+        desk->items.n = w->first;
+        desk->draws.n--;
         return;
     }
     if (w->effect == FX_KF)
         w->brk = lround(d->left + d->timing / 64.0 * r->par);
     bool seen = w->effect || (w->c[0] & 0xff) != 0xff;
     int want = seen | ((w->c[2] & 0xff) != 0xff) << 1 | ((w->c[3] & 0xff) != 0xff) << 2;
-    key_int(r, want);
+    key_int(desk, want);
     for (size_t i = 0; i < sizeof(w->filter) / 4; i++)
-        key_int(r, ((int *) &w->filter)[i]);
+        key_int(desk, ((int *) &w->filter)[i]);
     if (w->crop.x0 != -(1 << 20)) {
         for (int i = 0; i < 4; i++)
-            key_int(r, ((int *) &w->crop)[i]);
+            key_int(desk, ((int *) &w->crop)[i]);
     }
     bool fresh;
-    w->mask = ba_map_get(&r->masks, r->key.v, r->key.n, r->frame, &fresh);
+    w->mask = ba_map_get(&r->masks, desk->key.v, desk->key.n, r->frame, &fresh);
     if (fresh) {
-        w->mask->id = ++r->next_id;
-        int *job = ba_push(&r->mask_jobs);
-        if (job)
-            *job = w - r->draws.v;
+        w->mask->id = ba_new_id(r);
+        w->fresh = true;
+        ba_map_publish(&r->masks, w->mask);
     }
 }
 
 static bool start_draw(struct drawer *d, const struct ba_cell *c)
 {
-    ASS_Renderer *r = d->t->r;
-    const struct ba_look *l = &r->looks.v[c->look];
-    d->cur = ba_push(&r->draws);
+    struct ba_desk *desk = d->t->desk;
+    const struct ba_look *l = &desk->looks.v[c->look];
+    d->cur = ba_push(&desk->draws);
     if (!d->cur)
         return false;
     *d->cur = (struct ba_draw) {
-        .first = r->items.n,
+        .first = desk->items.n,
         .filter = make_filter(d->t, l, draw_flags(l, c->effect)),
         .effect = c->effect,
         .brk = c->timing > 0,
@@ -1347,13 +1392,14 @@ static bool start_draw(struct drawer *d, const struct ba_cell *c)
     d->box = (struct bounds) {1e9, 1e9, -1e9, -1e9};
     d->left = 1e9;
     d->timing = c->timing;
-    r->key.n = 0;
+    desk->key.n = 0;
     return true;
 }
 
 static bool add_draws(struct layout *t, struct ba_sprite *sp, struct ba_dvec dev)
 {
     ASS_Renderer *r = t->r;
+    struct ba_desk *desk = t->desk;
     struct drawer d = {.t = t, .sp = sp, .dev = dev};
     d.dev_x = (dev.x - r->set.left) * r->par + r->set.left;
     if (t->s->has_origin) {
@@ -1377,7 +1423,7 @@ static bool add_draws(struct layout *t, struct ba_sprite *sp, struct ba_dvec dev
         }
         fresh_run = false;
         for (int k = 0; k < c->n; k++) {
-            if (!add_item(&d, c, &r->glyphs.v[c->first + k]))
+            if (!add_item(&d, c, &desk->glyphs.v[c->first + k]))
                 return false;
         }
     }
@@ -1389,9 +1435,10 @@ static void find_clip_mask(struct layout *t, struct ba_sprite *sp)
 {
     const struct ba_eval *s = t->s;
     ASS_Renderer *r = t->r;
+    struct ba_desk *desk = t->desk;
     if (!s->vclip)
         return;
-    struct ba_shape *shape = ba_drawing_shape(r, s->vclip, s->vclip_len);
+    struct ba_shape *shape = ba_drawing_shape(desk, s->vclip, s->vclip_len);
     if (!shape || !shape->valid)
         return;
     double k = drawing_unit(s->vclip_scale) / 64;
@@ -1408,22 +1455,25 @@ static void find_clip_mask(struct layout *t, struct ba_sprite *sp)
     sp->vclip_inverse = s->vclip_inverse;
     if (!fresh)
         return;
-    m->id = ++r->next_id;
-    m->lod = ba_find_lod(r, shape->id, 0, &shape->o, fmax(key.sx, key.sy));
+    m->id = ba_new_id(r);
+    m->lod = ba_find_lod(desk, shape->id, 0, &shape->o, fmax(key.sx, key.sy));
     m->m[0][0] = key.sx;
     m->m[1][1] = key.sy;
     m->m[0][2] = key.left;
     m->m[1][2] = key.top;
     m->m[2][2] = 1;
     m->crop = (struct ba_rect) {0, 0, r->width, r->height};
-    struct ba_clip_mask **job = ba_push(&r->clip_jobs);
+    ba_map_publish(&r->clips, m);
+    struct ba_clip_mask **job = ba_push(&desk->clip_jobs);
     if (job)
         *job = m;
 }
 
-bool ba_layout_event(ASS_Renderer *r, struct ba_eval *s)
+bool ba_layout_event(struct ba_eval *s)
 {
-    struct layout t = {.r = r, .s = s, .cells = r->cells.v, .n = r->cells.n};
+    ASS_Renderer *r = s->r;
+    struct ba_desk *desk = s->desk;
+    struct layout t = {.r = r, .desk = desk, .s = s, .cells = desk->cells.v, .n = desk->cells.n};
     t.whole_text = s->encoding == -1 ||
                    (r->track->parser_priv->features & 1u << ASS_FEATURE_WHOLE_TEXT_LAYOUT);
     find_runs(&t);
@@ -1450,8 +1500,8 @@ bool ba_layout_event(ASS_Renderer *r, struct ba_eval *s)
 
     struct ba_sprite sp = {
         .event = s->event,
-        .first = r->draws.n,
-        .top = dev.y - r->lines.v[0].asc - t.pad_top,
+        .first = desk->draws.n,
+        .top = dev.y - desk->lines.v[0].asc - t.pad_top,
         .height = t.height + t.pad_bottom + t.pad_top,
         .left = (dev.x + t.x0) * r->par - t.pad_x + 0.5,
         .width = (t.x1 - t.x0) * r->par + 2 * t.pad_x + 0.5,
@@ -1461,7 +1511,7 @@ bool ba_layout_event(ASS_Renderer *r, struct ba_eval *s)
     place_clip(&t, &sp);
     if (!add_draws(&t, &sp, dev))
         return false;
-    sp.n = r->draws.n - sp.first;
+    sp.n = desk->draws.n - sp.first;
     if (sp.n)
         find_clip_mask(&t, &sp);
     if (s->look.border_style == 4) {
@@ -1470,7 +1520,7 @@ bool ba_layout_event(ASS_Renderer *r, struct ba_eval *s)
         sp.back_x = s->look.shadow_x > 0 ? lround(s->look.shadow_x * s->border_x) : 0;
         sp.back_y = s->look.shadow_y > 0 ? lround(s->look.shadow_y * s->border_y) : 0;
     }
-    struct ba_sprite *slot = ba_push(&r->sprites);
+    struct ba_sprite *slot = ba_push(&desk->sprites);
     if (slot)
         *slot = sp;
     return slot;
