@@ -94,7 +94,7 @@ void *ba_map_get(struct ba_map *map, const void *key, size_t len, uint32_t now,
     }
     n->hash = hash;
     n->len = len;
-    n->used = now;
+    n->born = n->used = now;
     memcpy(node_key(map, n), key, len);
     *fresh = true;
     return n + 1;
@@ -150,12 +150,19 @@ static size_t sweep(struct ba_map *map, uint32_t now, uint32_t age)
 
 size_t ba_map_tidy(struct ba_map *map, uint32_t now, uint32_t age, uint32_t share)
 {
+    return ba_map_tidy_brief(map, now, age, age, share);
+}
+
+size_t ba_map_tidy_brief(struct ba_map *map, uint32_t now, uint32_t age, uint32_t brief,
+                         uint32_t share)
+{
     size_t freed = 0;
     for (uint32_t i = 0; i < map->cap / share; i++) {
         struct ba_node **link = &map->slots[map->cursor++ & (map->cap - 1)];
         while (*link) {
             struct ba_node *n = *link;
-            if (now - n->used <= age) {
+            uint32_t idle = now - n->used, earned = brief + 4 * (n->used - n->born);
+            if (idle <= age && idle <= earned) {
                 link = &n->next;
                 continue;
             }

@@ -8,5 +8,7 @@ double ba_clock_ms(void);
 char *ba_strndup(const char *s, size_t n);
 void *ba_aligned_alloc(size_t align, size_t size);
 void ba_aligned_free(void *p);
+void *ba_pages_alloc(size_t size);
+void ba_pages_free(void *p, size_t size);
 FILE *ba_fopen(const char *path);
 void ba_list_dir(const char *path, void (*visit)(void *ctx, const char *name), void *ctx);

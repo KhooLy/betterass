@@ -4,6 +4,7 @@
 
 #include "cpu.h"
 #include "raster.h"
+#include "spare.h"
 #include "sys.h"
 
 #define ALIGN 64
@@ -31,7 +32,7 @@ bool ba_bitmap_alloc(struct ba_bitmap *b, int x, int y, int w, int h)
     int stride = align_up(w, ALIGN);
     if (h > INT32_MAX / 2 / stride)
         return false;
-    b->px = alloc_aligned((size_t) stride * h);
+    b->px = ba_spare_get((size_t) stride * h, &b->room);
     if (!b->px)
         return false;
     b->w = w;
@@ -42,7 +43,7 @@ bool ba_bitmap_alloc(struct ba_bitmap *b, int x, int y, int w, int h)
 
 void ba_bitmap_free(struct ba_bitmap *b)
 {
-    ba_aligned_free(b->px);
+    ba_spare_put(b->px, b->room);
     *b = (struct ba_bitmap) {0};
 }
 

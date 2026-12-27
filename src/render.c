@@ -5,6 +5,7 @@
 
 #include "index.h"
 #include "render.h"
+#include "spare.h"
 #include "sys.h"
 
 #define SHAPE_LIMIT 20000
@@ -14,6 +15,8 @@
 #define FRAME_BUDGET 2.5
 #define PROGRAM_LIMIT 20000
 #define KEEP_FRAMES 16
+#define KEEP_BRIEF 2
+#define SPARE_FRAMES 64
 #define FORGET_FRAMES 240
 #define BATCH 8
 #define CLIP_ROOM 64
@@ -168,7 +171,7 @@ static bool reuse(struct ba_desk *desk, struct ba_kept *k)
 {
     ASS_Renderer *r = desk->r;
     if (!k->live || r->now < k->from || r->now >= k->until || k->used + 1 < r->trimmed ||
-        r->frame - k->used > KEEP_FRAMES)
+        r->frame - k->used > KEEP_BRIEF)
         return false;
     if (!ba_vec_reserve(&desk->draws, desk->draws.n + k->sprite.n, sizeof(*desk->draws.v)))
         return false;
@@ -925,15 +928,17 @@ static void trim_caches(ASS_Renderer *r)
     }
     uint32_t age = r->mask_bytes > r->mask_limit / 2 ? KEEP_FRAMES :
                    r->mask_bytes > r->mask_limit / 4 ? 4 * KEEP_FRAMES : 6 * KEEP_FRAMES;
-    r->mask_bytes -= ba_map_tidy(&r->masks, r->frame, age, 16);
-    r->mask_bytes -= ba_map_tidy(&r->clips, r->frame, age, 16);
-    r->mask_bytes -= ba_map_tidy(&r->clipped, r->frame, age, 16);
+    r->mask_bytes -= ba_map_tidy_brief(&r->masks, r->frame, age, KEEP_BRIEF, 2);
+    r->mask_bytes -= ba_map_tidy_brief(&r->clips, r->frame, age, KEEP_BRIEF, 2);
+    r->mask_bytes -= ba_map_tidy_brief(&r->clipped, r->frame, age, KEEP_BRIEF, 2);
     if (r->mask_bytes > r->mask_limit) {
         r->mask_bytes = ba_map_trim(&r->masks, r->mask_limit / 2, r->frame);
         r->mask_bytes += ba_map_trim(&r->clips, r->mask_limit / 8, r->frame);
         r->mask_bytes += ba_map_trim(&r->clipped, r->mask_limit / 4, r->frame);
         r->trimmed = r->frame;
     }
+    if (r->frame % SPARE_FRAMES == 0)
+        ba_spare_tidy();
     struct ba_map *small[] = {
         &r->shapes, &r->strokes, &r->lods, &r->shaped, &r->programs,
     };
@@ -1086,6 +1091,7 @@ ASS_Renderer *ass_renderer_init(ASS_Library *lib)
     ASS_Renderer *r = calloc(1, sizeof(*r));
     if (!r)
         return NULL;
+    ba_spare_open();
     r->lib = lib;
     r->set.font_scale = 1;
     r->set.overrides = ASS_OVERRIDE_BIT_SELECTIVE_FONT_SCALE;
@@ -1149,6 +1155,7 @@ void ass_renderer_done(ASS_Renderer *r)
     if (r->ft)
         FT_Done_FreeType(r->ft);
     free(r);
+    ba_spare_close();
 }
 
 #define SET(field, value) do {      \

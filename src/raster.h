@@ -7,6 +7,7 @@ struct ba_sketch;
 struct ba_bitmap {
     uint8_t *px;
     int x, y, w, h, stride;
+    size_t room;
     struct ba_sketch *sketch;
     int part;
 };

@@ -45,6 +45,17 @@ void ba_aligned_free(void *p)
     _aligned_free(p);
 }
 
+void *ba_pages_alloc(size_t size)
+{
+    return VirtualAlloc(NULL, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+}
+
+void ba_pages_free(void *p, size_t size)
+{
+    (void) size;
+    VirtualFree(p, 0, MEM_RELEASE);
+}
+
 static wchar_t *widen(const char *s)
 {
     int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
@@ -80,6 +91,7 @@ void ba_list_dir(const char *path, void (*visit)(void *ctx, const char *name), v
 
 #else
 
+#include <sys/mman.h>
 #include <unistd.h>
 
 int ba_cpus(void)
@@ -97,6 +109,17 @@ void *ba_aligned_alloc(size_t align, size_t size)
 void ba_aligned_free(void *p)
 {
     free(p);
+}
+
+void *ba_pages_alloc(size_t size)
+{
+    void *p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return p == MAP_FAILED ? NULL : p;
+}
+
+void ba_pages_free(void *p, size_t size)
+{
+    munmap(p, size);
 }
 
 FILE *ba_fopen(const char *path)
