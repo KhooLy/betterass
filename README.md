@@ -73,7 +73,7 @@ A player has to opt in, because the masks end up in a texture instead of in memo
 3. Pass it to `ass_gpu_draw` (`ass/ass_gpu.h`) for an atlas texture and where each part sits in it
 4. Draw the parts from `ass_scene_parts` in order, each with its color
 
-It needs a libplacebo GPU with compute shaders and GLSL 4.30. When `ass_gpu_create` or `ass_gpu_draw` fails, turn scenes off and use the `ASS_Image` list.
+It needs a libplacebo GPU with compute shaders and GLSL 4.30, or OpenGL ES 3.1. On ES, stock libplacebo keeps compute shaders and storage buffers off, so it needs [this patch](https://github.com/KhooLy/mpv/blob/integrated/third_party/libplacebo-gles-compute.patch), and the atlas stops at 4096x4096, which very heavy 4K scenes outgrow. When `ass_gpu_create` or `ass_gpu_draw` fails, turn scenes off and use the `ASS_Image` list.
 
 ## License
 

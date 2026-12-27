@@ -10,17 +10,20 @@
 
 #define ATLAS_START 4096
 #define ATLAS_MAX 8192
+#define ATLAS_START_ES 2048
+#define ATLAS_MAX_ES 4096
 #define MAX_CELLS (24 << 20)
 #define MIN_CELLS (2 << 20)
 #define WHITE 8
+#define CLEAR_GROUP 128
 #define EDGE_GROUP 64
 #define ROW_GROUP 32
 #define TILE 8
 #define ROW_LIMIT 1024
 #define INPUT_SETS 8
 
-enum { CLEAR, EDGES, SUM, ACROSS, DOWN, PAINT, CLIP, STAGES };
-enum { CELLS, POINTS, LAYERS, PARTS, WORK, WEIGHTS, BUFFERS };
+enum { CLEAR, EDGES, SUM, ACROSS, DOWN, PAINT, CLIP, LIFT, DROP, STAGES };
+enum { CELLS, POINTS, LAYERS, PARTS, WORK, WEIGHTS, BUFFERS, ATLAS = BUFFERS, BINDS };
 
 struct layer {
     uint32_t cells[2], small, wide;
@@ -67,6 +70,7 @@ struct ass_gpu {
     pl_buf *bufs;
     int set;
     pl_tex atlas;
+    int atlas_start, atlas_max;
 
     struct slot *slots;
     int n_slots, cap_slots;
@@ -103,44 +107,85 @@ static bool reserve(void *vec, int n, size_t size)
 
 #define PUSH(vec) (reserve(vec, (vec)->n + 1, sizeof(*(vec)->v)) ? &(vec)->v[(vec)->n++] : NULL)
 
+#define USES(which) (1 << (which))
+
 static const struct {
     const char *text, *define;
+    int uses;
 } stages[STAGES] = {
-    [CLEAR] = {clear_glsl, ""},
-    [EDGES] = {edges_glsl, ""},
-    [SUM] = {sum_glsl, ""},
-    [ACROSS] = {blur_glsl, "#define ACROSS\n"},
-    [DOWN] = {blur_glsl, ""},
-    [PAINT] = {paint_glsl, ""},
-    [CLIP] = {paint_glsl, "#define CLIP\n"},
+    [CLEAR] = {clear_glsl, "", USES(CELLS) | USES(WORK)},
+    [EDGES] = {edges_glsl, "", USES(CELLS) | USES(POINTS) | USES(LAYERS) | USES(WORK)},
+    [SUM] = {sum_glsl, "", USES(CELLS) | USES(LAYERS) | USES(WORK)},
+    [ACROSS] = {
+        blur_glsl, "#define ACROSS\n", USES(CELLS) | USES(LAYERS) | USES(WORK) | USES(WEIGHTS),
+    },
+    [DOWN] = {blur_glsl, "", USES(CELLS) | USES(LAYERS) | USES(WORK) | USES(WEIGHTS)},
+    [PAINT] = {
+        paint_glsl, "", USES(CELLS) | USES(LAYERS) | USES(PARTS) | USES(WORK) | USES(ATLAS),
+    },
+    [CLIP] = {paint_glsl, "#define CLIP\n", USES(PARTS) | USES(WORK) | USES(ATLAS)},
+    [LIFT] = {
+        paint_glsl, "#define CLIP\n#define LIFT\n",
+        USES(CELLS) | USES(PARTS) | USES(WORK) | USES(ATLAS),
+    },
+    [DROP] = {
+        paint_glsl, "#define CLIP\n#define DROP\n",
+        USES(CELLS) | USES(PARTS) | USES(WORK) | USES(ATLAS),
+    },
 };
 
-static pl_pass make_pass(pl_gpu gpu, int stage)
+static const struct {
+    const char *name, *decl;
+} binds[BINDS] = {
+    [CELLS] = {"Cells", "buffer Cells { uint cells[]; }"},
+    [POINTS] = {"Points", "readonly buffer Points { vec2 points[]; }"},
+    [LAYERS] = {"Layers", "readonly buffer Layers { Layer layers[]; }"},
+    [PARTS] = {"Parts", "readonly buffer Parts { Part parts[]; }"},
+    [WORK] = {"Work", "readonly buffer Work { uvec4 work[]; }"},
+    [WEIGHTS] = {"Weights", "readonly buffer Weights { float weights[]; }"},
+    [ATLAS] = {"atlas", "uniform image2D atlas"},
+};
+
+static pl_pass make_pass(pl_gpu gpu, pl_fmt fmt, int stage)
 {
-    static const char *const names[] = {
-        "Cells", "Segs", "Layers", "Parts", "Work", "Weights", "atlas",
-    };
-    struct pl_desc descs[BUFFERS + 1];
-    for (int i = 0; i <= BUFFERS; i++) {
-        bool written = i == CELLS || i == BUFFERS;
-        descs[i] = (struct pl_desc) {
-            .name = names[i],
-            .type = i == BUFFERS ? PL_DESC_STORAGE_IMG : PL_DESC_BUF_STORAGE,
-            .binding = i,
-            .access = written ? PL_DESC_ACCESS_READWRITE : PL_DESC_ACCESS_READONLY,
+    char head[1024], *text;
+    int len = snprintf(head, sizeof(head), "#version %d%s\n%s#define STAGE %d\n%s%s",
+                       gpu->glsl.version, gpu->glsl.gles ? " es" : "",
+                       gpu->glsl.gles ? "precision highp float;\nprecision highp int;\n"
+                                        "precision highp image2D;\n" : "",
+                       stage, stages[stage].uses & USES(LAYERS) ? "#define HAS_LAYERS\n" : "",
+                       stages[stage].define);
+    char decls[1024];
+    int at = 0, n = 0, used[PL_DESC_TYPE_COUNT] = {0};
+    struct pl_desc descs[BINDS];
+    for (int i = 0; i < BINDS; i++) {
+        if (!(stages[stage].uses & USES(i)))
+            continue;
+        enum pl_desc_type type = i < BUFFERS ? PL_DESC_BUF_STORAGE : PL_DESC_STORAGE_IMG;
+        int binding = used[pl_desc_namespace(gpu, type)]++;
+        descs[n++] = (struct pl_desc) {
+            .name = binds[i].name, .type = type, .binding = binding,
+            .access = i == CELLS || (i == ATLAS && stage == CLIP) ? PL_DESC_ACCESS_READWRITE :
+                      i == ATLAS && stage != LIFT ? PL_DESC_ACCESS_WRITEONLY :
+                      PL_DESC_ACCESS_READONLY,
         };
+        const char *access = i != ATLAS || stage == CLIP ? "" :
+                             stage == LIFT ? "readonly " : "writeonly ";
+        at += snprintf(decls + at, sizeof(decls) - at, "layout(%s, binding=%d) %s%s;\n",
+                       i < BUFFERS ? "std430" : fmt->glsl_format, binding, access,
+                       binds[i].decl);
     }
-    size_t cap = sizeof(common_glsl) + strlen(stages[stage].text) + 128;
-    char *text = malloc(cap);
+    size_t cap = len + sizeof(structs_glsl) + at + sizeof(common_glsl) +
+                 strlen(stages[stage].text) + 1;
+    text = malloc(cap);
     if (!text)
         return NULL;
-    snprintf(text, cap, "#version %d\n#define STAGE %d\n%s%s%s", gpu->glsl.version, stage,
-             stages[stage].define, common_glsl, stages[stage].text);
+    snprintf(text, cap, "%s%s%s%s%s", head, structs_glsl, decls, common_glsl, stages[stage].text);
     pl_pass pass = pl_pass_create(gpu, &(struct pl_pass_params) {
         .type = PL_PASS_COMPUTE,
         .glsl_shader = text,
         .descriptors = descs,
-        .num_descriptors = stage >= PAINT ? BUFFERS + 1 : BUFFERS,
+        .num_descriptors = n,
     });
     free(text);
     return pass;
@@ -277,12 +322,11 @@ static bool admit_all(ASS_GPU *g, const ASS_Scene *scene)
 static bool settle(ASS_GPU *g, const ASS_Scene *scene)
 {
     g->fresh.n = 0;
-    if (!g->atlas && !reset_atlas(g, ATLAS_START))
+    if (!g->atlas && !reset_atlas(g, g->atlas_start))
         return false;
     if (admit_all(g, scene))
         return true;
-    int max = g->gpu->limits.max_tex_2d_dim < ATLAS_MAX ? ATLAS_START : ATLAS_MAX;
-    for (int size = g->atlas->params.w; size <= max; size *= 2) {
+    for (int size = g->atlas->params.w; size <= g->atlas_max; size *= 2) {
         if (!reset_atlas(g, size))
             return false;
         if (admit_all(g, scene))
@@ -447,13 +491,19 @@ static void add_clip(ASS_GPU *g, const struct ba_sketch *s)
     const ASS_GPUPlace *at = &find_slot(g, s->id)->at[0];
     const ASS_GPUPlace *src = &find_slot(g, s->src->id)->at[s->src_part];
     const ASS_GPUPlace *clip = &find_slot(g, s->clip->id)->at[0];
-    add_part(g, CLIP, &(struct part) {
+    bool es = g->gpu->glsl.gles;
+    add_part(g, es ? LIFT : CLIP, &(struct part) {
+        .layer = g->n_cells,
         .x = at->x, .y = at->y, .w = at->w, .h = at->h,
         .off_x = src->x + s->src_x, .off_y = src->y + s->src_y,
         .hole_x = s->clip_x, .hole_y = s->clip_y,
         .clip_x = clip->x, .clip_y = clip->y, .clip_w = clip->w, .clip_h = clip->h,
         .inverse = s->inverse,
     });
+    if (es) {
+        add_tiles(g, DROP, g->parts.n - 1, at->w, at->h);
+        g->n_cells += (size_t) at->w * at->h;
+    }
 }
 
 static bool fit_buffer(ASS_GPU *g, int which, size_t size)
@@ -479,20 +529,28 @@ static bool fit_buffer(ASS_GPU *g, int which, size_t size)
 
 ASS_GPU *ass_gpu_create(pl_gpu gpu)
 {
-    pl_fmt fmt = pl_find_named_fmt(gpu, "r8");
+    bool es = gpu->glsl.gles;
+    pl_fmt fmt = pl_find_named_fmt(gpu, es ? "rgba8" : "r8");
     unsigned caps = PL_FMT_CAP_STORABLE | PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR;
-    if (!gpu->glsl.compute || gpu->glsl.gles || gpu->glsl.version < 430 ||
-        gpu->glsl.max_group_threads < 256 || !fmt || (fmt->caps & caps) != caps ||
+    if (!gpu->glsl.compute || gpu->glsl.version < (es ? 310 : 430) ||
+        gpu->glsl.max_group_threads < CLEAR_GROUP || !fmt || (fmt->caps & caps) != caps ||
         gpu->limits.max_ssbo_size < MIN_CELLS * 4 ||
-        gpu->limits.max_tex_2d_dim < ATLAS_START)
+        gpu->limits.max_tex_2d_dim < (es ? ATLAS_MAX_ES : ATLAS_START))
         return NULL;
     ASS_GPU *g = calloc(1, sizeof(*g));
     if (!g)
         return NULL;
     g->gpu = gpu;
     g->fmt = fmt;
+    g->atlas_start = es ? ATLAS_START_ES : ATLAS_START;
+    if (es)
+        g->atlas_max = ATLAS_MAX_ES;
+    else
+        g->atlas_max = gpu->limits.max_tex_2d_dim < ATLAS_MAX ? ATLAS_START : ATLAS_MAX;
     for (int i = 0; i < STAGES; i++) {
-        g->passes[i] = make_pass(gpu, i);
+        if (es ? i == CLIP : i == LIFT || i == DROP)
+            continue;
+        g->passes[i] = make_pass(gpu, fmt, i);
         g->timers[i] = pl_timer_create(gpu);
         if (!g->passes[i]) {
             ass_gpu_destroy(g);
@@ -500,7 +558,7 @@ ASS_GPU *ass_gpu_create(pl_gpu gpu)
         }
     }
     g->bufs = g->inputs[0];
-    if (!reset_atlas(g, ATLAS_START) || !fit_buffer(g, CELLS, MIN_CELLS * 4)) {
+    if (!reset_atlas(g, g->atlas_start) || !fit_buffer(g, CELLS, MIN_CELLS * 4)) {
         ass_gpu_destroy(g);
         return NULL;
     }
@@ -542,13 +600,15 @@ static void run_stage(ASS_GPU *g, int stage, int groups)
 {
     if (!groups)
         return;
-    struct pl_desc_binding binds[BUFFERS + 1];
-    for (int i = 0; i < BUFFERS; i++)
-        binds[i] = (struct pl_desc_binding) {.object = i == CELLS ? g->cells : g->bufs[i]};
-    binds[BUFFERS] = (struct pl_desc_binding) {.object = g->atlas};
+    struct pl_desc_binding bound[BINDS] = {0};
+    int n = 0;
+    for (int i = 0; i < BINDS; i++) {
+        if (stages[stage].uses & USES(i))
+            bound[n++].object = i == CELLS ? g->cells : i < BUFFERS ? g->bufs[i] : (void *) g->atlas;
+    }
     pl_pass_run(g->gpu, &(struct pl_pass_run_params) {
         .pass = g->passes[stage],
-        .desc_bindings = binds,
+        .desc_bindings = bound,
         .timer = g->timers[stage],
         .compute_groups = {
             groups < ROW_LIMIT ? groups : ROW_LIMIT, (groups + ROW_LIMIT - 1) / ROW_LIMIT, 1,
@@ -598,7 +658,7 @@ static bool flush(ASS_GPU *g)
     }
     if (ok) {
         g->work.v[CLEAR].v[0] = edges;
-        g->groups[CLEAR] = (edges + 255) / 256;
+        g->groups[CLEAR] = (edges + CLEAR_GROUP - 1) / CLEAR_GROUP;
     }
     next_inputs(g);
     ok = ok && fit_buffer(g, CELLS, (total ? total : 1) * 4) &&
@@ -634,8 +694,13 @@ static bool paint(ASS_GPU *g)
     }
     ok = ok && flush(g);
     for (int i = 0; ok && i < g->fresh.n; i++) {
-        if (g->fresh.v[i]->src)
-            add_clip(g, g->fresh.v[i]);
+        const struct ba_sketch *s = g->fresh.v[i];
+        if (!s->src)
+            continue;
+        const ASS_GPUPlace *at = &find_slot(g, s->id)->at[0];
+        if (g->n_cells && g->n_cells + (size_t) at->w * at->h > MAX_CELLS)
+            ok = flush(g);
+        add_clip(g, s);
     }
     return ok && flush(g);
 }
@@ -659,7 +724,7 @@ bool ass_gpu_draw(ASS_GPU *g, const ASS_Scene *scene, pl_tex *atlas, ASS_GPUPlac
 {
     g->broken = false;
     if (!settle(g, scene) || !paint(g)) {
-        reset_atlas(g, ATLAS_START);
+        reset_atlas(g, g->atlas_start);
         return false;
     }
     g->blank = false;

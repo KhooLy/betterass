@@ -1,6 +1,6 @@
 #pragma once
 
-static const char common_glsl[] =
+static const char structs_glsl[] =
 "struct Layer {\n"
 "    uint cells[2], small, wide;\n"
 "    int stride, w, h, small_w, small_h;\n"
@@ -13,13 +13,9 @@ static const char common_glsl[] =
 "    float shift_x, shift_y;\n"
 "    int clip_x, clip_y, clip_w, clip_h, inverse, off_x, off_y;\n"
 "    int spare;\n"
-"};\n"
-"layout(std430, binding=0) buffer Cells { uint cells[]; };\n"
-"layout(std430, binding=1) readonly buffer Points { vec2 points[]; };\n"
-"layout(std430, binding=2) readonly buffer Layers { Layer layers[]; };\n"
-"layout(std430, binding=3) readonly buffer Parts { Part parts[]; };\n"
-"layout(std430, binding=4) readonly buffer Work { uvec4 work[]; };\n"
-"layout(std430, binding=5) readonly buffer Weights { float weights[]; };\n"
+"};\n";
+
+static const char common_glsl[] =
 "#define GROUP (gl_WorkGroupID.y * 1024u + gl_WorkGroupID.x)\n"
 "bool pick(out uvec4 job)\n"
 "{\n"
@@ -43,6 +39,7 @@ static const char common_glsl[] =
 "{\n"
 "    return ivec2(uvec2(job.y % job.z, job.y / job.z) * 8u + gl_LocalInvocationID.xy);\n"
 "}\n"
+"#ifdef HAS_LAYERS\n"
 "float raw(int i, ivec2 p)\n"
 "{\n"
 "    if (p.x < 0 || p.y < 0 || p.x >= layers[i].w || p.y >= layers[i].h)\n"
@@ -54,13 +51,14 @@ static const char common_glsl[] =
 "    if (p.x < 0 || p.y < 0 || p.x >= layers[i].small_w || p.y >= layers[i].small_h)\n"
 "        return 0.0;\n"
 "    return uintBitsToFloat(cells[base + uint(p.y * layers[i].small_w + p.x)]);\n"
-"}\n";
+"}\n"
+"#endif\n";
 
 static const char clear_glsl[] =
-"layout(local_size_x = 256) in;\n"
+"layout(local_size_x = 128) in;\n"
 "void main()\n"
 "{\n"
-"    uint i = GROUP * 256u + gl_LocalInvocationID.x;\n"
+"    uint i = GROUP * 128u + gl_LocalInvocationID.x;\n"
 "    if (i < work[STAGE].x)\n"
 "        cells[i] = 0u;\n"
 "}\n";
@@ -220,8 +218,8 @@ static const char blur_glsl[] =
 "}\n";
 
 static const char paint_glsl[] =
-"layout(binding=6, r8) uniform image2D atlas;\n"
 "layout(local_size_x = 8, local_size_y = 8) in;\n"
+"#ifndef CLIP\n"
 "float value(int i, ivec2 p)\n"
 "{\n"
 "    if (layers[i].blurred == 0)\n"
@@ -244,6 +242,7 @@ static const char paint_glsl[] =
 "    float h = value(parts[k].hole, p + ivec2(parts[k].hole_x, parts[k].hole_y));\n"
 "    return v > h + 0.002 ? v - h * 0.5 : 0.0;\n"
 "}\n"
+"#endif\n"
 "void main()\n"
 "{\n"
 "    uvec4 job;\n"
@@ -255,7 +254,9 @@ static const char paint_glsl[] =
 "        return;\n"
 "    float v;\n"
 "    ivec2 to = ivec2(parts[k].x, parts[k].y) + p;\n"
-"#ifdef CLIP\n"
+"#if defined(DROP)\n"
+"    v = uintBitsToFloat(cells[parts[k].layer + p.y * parts[k].w + p.x]);\n"
+"#elif defined(CLIP)\n"
 "    v = imageLoad(atlas, ivec2(parts[k].off_x, parts[k].off_y) + p).r;\n"
 "    ivec2 c = p + ivec2(parts[k].hole_x, parts[k].hole_y);\n"
 "    float m = 0.0;\n"
@@ -273,5 +274,9 @@ static const char paint_glsl[] =
 "                mix(holed(k, p - ivec2(0, 1)), holed(k, p - ivec2(1, 1)), f.x), f.y);\n"
 "    }\n"
 "#endif\n"
+"#ifdef LIFT\n"
+"    cells[parts[k].layer + p.y * parts[k].w + p.x] = floatBitsToUint(v);\n"
+"#else\n"
 "    imageStore(atlas, to, vec4(v, 0.0, 0.0, 1.0));\n"
+"#endif\n"
 "}\n";
