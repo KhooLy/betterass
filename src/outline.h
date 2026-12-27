@@ -75,5 +75,6 @@ void ba_outline_free(struct ba_outline *o);
 bool ba_line_add(struct ba_lines *l, double x0, double y0, double x1, double y1);
 bool ba_flatten(struct ba_lines *l, const struct ba_outline *o,
                 double m[3][3], double tol);
+int ba_outline_turn(const struct ba_outline *o);
 bool ba_stroke(struct ba_outline out[2], const struct ba_outline *src,
-               double sx, double sy, double bx, double by, double tol);
+               double sx, double sy, double bx, double by, double tol, int turn);

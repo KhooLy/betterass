@@ -554,7 +554,7 @@ static bool stroke_side(struct stroker *s, const struct poly *poly, bool left)
 }
 
 static bool stroke_contour(struct ba_outline out[2], struct poly *poly,
-                           double bx, double by, double arc_step)
+                           double bx, double by, double arc_step, int turn)
 {
     while (poly->n > 1) {
         struct ba_dvec a = poly->v[0], b = poly->v[poly->n - 1];
@@ -572,15 +572,48 @@ static bool stroke_contour(struct ba_outline out[2], struct poly *poly,
         s.out->n_pts--;
         return close_poly(&s);
     }
-    if (!stroke_side(&s, poly, false))
+    if (turn >= 0 && !stroke_side(&s, poly, false))
         return false;
+    if (turn > 0)
+        return true;
     s.out = &out[1];
     s.first = out[1].n_pts;
     return stroke_side(&s, poly, true);
 }
 
+int ba_outline_turn(const struct ba_outline *o)
+{
+    int n = o->n_pts, turn = 0, flips_x = 0, flips_y = 0;
+    for (int i = 0; i < o->n_segs; i++) {
+        if ((o->segs[i] & SEG_END) && i != o->n_segs - 1)
+            return 0;
+    }
+    if (n < 3)
+        return 0;
+    struct ba_dvec last = {0}, first = {0};
+    for (int i = 0; i <= n; i++) {
+        struct ba_vec a = o->pts[i % n], b = o->pts[(i + 1) % n];
+        struct ba_dvec d = {(double) b.x - a.x, (double) b.y - a.y};
+        if (i == n)
+            d = first;
+        if (!d.x && !d.y)
+            continue;
+        if (!first.x && !first.y)
+            last = first = d;
+        double cross = last.x * d.y - last.y * d.x;
+        int side = (cross > 0) - (cross < 0);
+        if (side * turn < 0 || (!side && last.x * d.x + last.y * d.y < 0))
+            return 0;
+        turn = side ? side : turn;
+        flips_x += (last.x < 0) != (d.x < 0);
+        flips_y += (last.y < 0) != (d.y < 0);
+        last = d;
+    }
+    return flips_x <= 2 && flips_y <= 2 ? turn : 0;
+}
+
 bool ba_stroke(struct ba_outline out[2], const struct ba_outline *src,
-               double sx, double sy, double bx, double by, double tol)
+               double sx, double sy, double bx, double by, double tol, int turn)
 {
     bx = fmax(bx, tol);
     by = fmax(by, tol);
@@ -610,7 +643,7 @@ bool ba_stroke(struct ba_outline out[2], const struct ba_outline *src,
         p[0] = p[kind];
         at += kind;
         if (end) {
-            ok = ok && stroke_contour(out, &poly, bx, by, arc_step);
+            ok = ok && stroke_contour(out, &poly, bx, by, arc_step, turn);
             poly.n = 0;
             fresh = true;
         }

@@ -141,8 +141,9 @@ static void stroke_job(void *ctx, int i, int worker)
 {
     ASS_Renderer *r = ctx;
     struct ba_stroke *s = r->stroke_jobs.v[i];
-    s->ready = ba_stroke(s->o, &s->src->o, s->sx, s->sy, s->bx, s->by, 16);
-    if (s->ready)
+    int turn = ba_outline_turn(&s->src->o);
+    s->ready = ba_stroke(s->o, &s->src->o, s->sx, s->sy, s->bx, s->by, 16, turn);
+    if (s->ready && !turn)
         drop_covered_side(&r->scratch[worker], s->o);
 }
 
