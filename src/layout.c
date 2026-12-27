@@ -1150,6 +1150,23 @@ static double glyph_left(const struct ba_item *it)
     return left_edge(it->shape, m, 1e9);
 }
 
+static double blur_sigma(int step)
+{
+    return expm1(step / 256.0) * 32;
+}
+
+static double pixel_scale(double m[3][3], struct ba_rect box, double sigma)
+{
+    double z = 1e9, s = 0;
+    for (int i = 0; i < 4; i++) {
+        double x = i & 1 ? box.x1 : box.x0, y = i & 2 ? box.y1 : box.y0;
+        z = fmin(z, m[2][0] * x + m[2][1] * y + m[2][2]);
+    }
+    for (int j = 0; j < 2; j++)
+        s = fmax(s, sqrt(m[0][j] * m[0][j] + m[1][j] * m[1][j]));
+    return s / fmax(z, MIN_Z) / (1 + 0.5 * sigma);
+}
+
 struct drawer {
     struct layout *t;
     struct ba_sprite *sp;
@@ -1229,17 +1246,18 @@ static bool add_item(struct drawer *d, const struct ba_cell *c, const struct ba_
     }
     cover(&d->box, it.fill, shape->box.x0 - grow[0], shape->box.y0 - grow[1],
           shape->box.x1 + grow[0], shape->box.y1 + grow[1]);
+    double sigma = fmin(blur_sigma(d->cur->filter.blur_x), blur_sigma(d->cur->filter.blur_y));
+    it.lod = ba_find_lod(r, shape->id, 0, &shape->o, pixel_scale(it.fill, shape->box, sigma));
+    for (int k = 0; it.stroke && k < 2; k++) {
+        double scale = pixel_scale(it.fill, shape->box, sigma) / fmin(it.stroke->sx, it.stroke->sy);
+        it.edge_lod[k] = ba_find_lod(r, it.stroke->id, k, &it.stroke->o[k], scale);
+    }
     struct ba_item *slot = ba_push(&r->items);
     if (!slot)
         return false;
     *slot = it;
     d->cur->n++;
     return true;
-}
-
-static double blur_sigma(int step)
-{
-    return expm1(step / 256.0) * 32;
 }
 
 static bool fit_crop(struct drawer *d)
@@ -1387,7 +1405,7 @@ static void find_clip_mask(struct layout *t, struct ba_sprite *sp)
     if (!fresh)
         return;
     m->id = ++r->next_id;
-    m->shape = shape;
+    m->lod = ba_find_lod(r, shape->id, 0, &shape->o, fmax(key.sx, key.sy));
     m->m[0][0] = key.sx;
     m->m[1][1] = key.sy;
     m->m[0][2] = key.left;

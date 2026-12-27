@@ -79,9 +79,17 @@ struct ba_dline {
     double asc, desc;
 };
 
+struct ba_lod {
+    struct ba_path path;
+    const struct ba_outline *src;
+    double scale;
+    bool ready;
+};
+
 struct ba_item {
     struct ba_shape *shape;
     struct ba_stroke *stroke;
+    struct ba_lod *lod, *edge_lod[2];
     double fill[3][3], edge[3][3];
 };
 
@@ -108,7 +116,7 @@ struct ba_draw {
 
 struct ba_clip_mask {
     struct ba_bitmap b;
-    struct ba_shape *shape;
+    struct ba_lod *lod;
     double m[3][3];
     struct ba_rect crop;
     uint32_t id;
@@ -174,13 +182,15 @@ struct ass_renderer {
     uint32_t frame;
     uint32_t next_id;
 
-    struct ba_map shapes, strokes, shaped, masks, clips, clipped, fonts_by_name, programs;
+    struct ba_map shapes, strokes, lods, shaped, masks, clips, clipped, fonts_by_name, programs;
     size_t mask_limit, mask_bytes;
     uint32_t shape_limit;
     bool stale, stale_fonts;
     int n_library_fonts;
 
     struct ba_pool *pool;
+    struct ba_scratch *scratch;
+    int n_scratch;
     int threads, pool_threads;
 
     hb_buffer_t *hb;
@@ -200,6 +210,7 @@ struct ass_renderer {
     BA_VEC(struct ba_draw) draws;
     BA_VEC(struct ba_sprite) sprites;
     BA_VEC(struct ba_stroke *) stroke_jobs;
+    BA_VEC(struct ba_lod *) lod_jobs;
     BA_VEC(int) mask_jobs;
     BA_VEC(struct ba_clip_mask *) clip_jobs;
     BA_VEC(struct ba_clipped *) cut_jobs;
@@ -269,6 +280,8 @@ bool ba_eval_event(struct ba_eval *s, ASS_Renderer *r, ASS_Event *event,
 bool ba_layout_event(ASS_Renderer *r, struct ba_eval *s);
 
 struct ba_shape *ba_drawing_shape(ASS_Renderer *r, const char *text, int len);
+struct ba_lod *ba_find_lod(ASS_Renderer *r, uint32_t id, int side,
+                           const struct ba_outline *src, double scale);
 void ba_run_jobs(ASS_Renderer *r);
 struct ba_clipped *ba_clip_bitmap(ASS_Renderer *r, const struct ba_bitmap *src, uint64_t id,
                                   const struct ba_clip_mask *clip, int dx, int dy,

@@ -536,6 +536,7 @@ static void trim_caches(ASS_Renderer *r)
         ba_map_clear(&r->clips);
         ba_map_clear(&r->clipped);
         ba_map_clear(&r->strokes);
+        ba_map_clear(&r->lods);
         ba_map_clear(&r->shapes);
         ba_map_clear(&r->shaped);
         r->mask_bytes = 0;
@@ -551,8 +552,10 @@ static void trim_caches(ASS_Renderer *r)
         r->mask_bytes += ba_map_trim(&r->clips, r->mask_limit / 8, r->frame);
         r->mask_bytes += ba_map_trim(&r->clipped, r->mask_limit / 4, r->frame);
     }
-    struct ba_map *small[] = {&r->shapes, &r->strokes, &r->shaped, &r->programs};
-    for (int i = 0; i < 4; i++) {
+    struct ba_map *small[] = {
+        &r->shapes, &r->strokes, &r->lods, &r->shaped, &r->programs,
+    };
+    for (int i = 0; i < 5; i++) {
         if (small[i]->n > r->shape_limit)
             ba_map_trim(small[i], r->shape_limit / 2, r->frame);
     }
@@ -587,6 +590,14 @@ static bool start_frame(ASS_Renderer *r, ASS_Track *track, long long now)
         ba_pool_free(r->pool);
         r->pool = r->threads > 1 ? ba_pool_create(r->threads) : NULL;
         r->pool_threads = r->threads;
+    }
+    if (r->n_scratch < r->threads) {
+        struct ba_scratch *s = realloc(r->scratch, r->threads * sizeof(*s));
+        if (!s)
+            return false;
+        memset(s + r->n_scratch, 0, (r->threads - r->n_scratch) * sizeof(*s));
+        r->scratch = s;
+        r->n_scratch = r->threads;
     }
     r->par = pixel_aspect(r);
     if (r->stateless) {
@@ -673,16 +684,19 @@ void ass_renderer_done(ASS_Renderer *r)
     if (!r)
         return;
     ba_pool_free(r->pool);
+    for (int i = 0; i < r->n_scratch; i++)
+        ba_scratch_free(&r->scratch[i]);
+    free(r->scratch);
     struct ba_map *maps[] = {
-        &r->masks, &r->clips, &r->clipped, &r->strokes, &r->shapes, &r->shaped,
-        &r->fonts_by_name, &r->programs,
+        &r->masks, &r->clips, &r->clipped, &r->strokes, &r->lods, &r->shapes,
+        &r->shaped, &r->fonts_by_name, &r->programs,
     };
     for (size_t i = 0; i < sizeof(maps) / sizeof(maps[0]); i++)
         ba_map_clear(maps[i]);
     void *lists[] = {
         r->looks.v, r->cells.v, r->drawings.v, r->glyphs.v, r->lines.v, r->text.v,
         r->levels.v, r->bidi.v, r->order.v, r->breaks.v, r->key.v, r->items.v, r->draws.v,
-        r->sprites.v, r->stroke_jobs.v, r->mask_jobs.v, r->clip_jobs.v, r->cut_jobs.v,
+        r->sprites.v, r->stroke_jobs.v, r->lod_jobs.v, r->mask_jobs.v, r->clip_jobs.v, r->cut_jobs.v,
         r->active.v, r->images[0].v, r->images[1].v, r->slots.v, r->solid,
         r->index.order, r->index.max_end, r->user_style.FontName,
     };

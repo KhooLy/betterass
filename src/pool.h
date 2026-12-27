@@ -2,7 +2,7 @@
 
 struct ba_pool;
 
-typedef void (*ba_job)(void *ctx, int index);
+typedef void (*ba_job)(void *ctx, int index, int worker);
 
 struct ba_pool *ba_pool_create(int threads);
 void ba_pool_free(struct ba_pool *pool);

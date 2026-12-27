@@ -4,8 +4,6 @@
 
 #include "render.h"
 
-#define FLAT 0.1
-
 static void drop_shape(void *v)
 {
     ba_outline_free(&((struct ba_shape *) v)->o);
@@ -16,6 +14,11 @@ static void drop_stroke(void *v)
     struct ba_stroke *s = v;
     ba_outline_free(&s->o[0]);
     ba_outline_free(&s->o[1]);
+}
+
+static void drop_lod(void *v)
+{
+    ba_path_free(&((struct ba_lod *) v)->path);
 }
 
 static void drop_shaped(void *v)
@@ -71,6 +74,7 @@ void ba_mask_maps(ASS_Renderer *r)
 {
     r->shapes = (struct ba_map) {.value_size = sizeof(struct ba_shape), .drop = drop_shape};
     r->strokes = (struct ba_map) {.value_size = sizeof(struct ba_stroke), .drop = drop_stroke};
+    r->lods = (struct ba_map) {.value_size = sizeof(struct ba_lod), .drop = drop_lod};
     r->shaped = (struct ba_map) {.value_size = 16, .drop = drop_shaped};
     r->fonts_by_name = (struct ba_map) {.value_size = 16};
     r->programs = (struct ba_map) {.value_size = 16, .drop = drop_program};
@@ -82,54 +86,83 @@ void ba_mask_maps(ASS_Renderer *r)
                                   .drop = drop_clipped, .size = clipped_size};
 }
 
-static void stroke_job(void *ctx, int i)
+static void stroke_job(void *ctx, int i, int worker)
 {
+    (void) worker;
     ASS_Renderer *r = ctx;
     struct ba_stroke *s = r->stroke_jobs.v[i];
     s->ready = ba_stroke(s->o, &s->src->o, s->sx, s->sy, s->bx, s->by, 16);
 }
 
-static void local(double out[3][3], double m[3][3], int x, int y)
+struct ba_lod *ba_find_lod(ASS_Renderer *r, uint32_t id, int side,
+                           const struct ba_outline *src, double scale)
 {
-    for (int j = 0; j < 3; j++) {
-        out[0][j] = m[0][j] - m[2][j] * x;
-        out[1][j] = m[1][j] - m[2][j] * y;
-        out[2][j] = m[2][j];
+    struct {
+        uint32_t id;
+        int side, level;
+    } key = {id, side, 0};
+    frexp(scale, &key.level);
+    bool fresh;
+    struct ba_lod *l = ba_map_get(&r->lods, &key, sizeof(key), r->frame, &fresh);
+    if (fresh) {
+        l->src = src;
+        l->scale = ldexp(1, key.level);
+        struct ba_lod **job = ba_push(&r->lod_jobs);
+        if (job)
+            *job = l;
     }
+    return l;
 }
 
-static void add_outline(struct ba_lines *l, const struct ba_outline *o, double m[3][3],
-                        const struct ba_draw *d)
+static void lod_job(void *ctx, int i, int worker)
 {
+    (void) worker;
+    struct ba_lod *l = ((ASS_Renderer *) ctx)->lod_jobs.v[i];
+    l->ready = ba_path_simplify(&l->path, l->src, l->scale);
+}
+
+static void add_lod(struct ba_path *out, const struct ba_lod *l, double m[3][3], int x, int y)
+{
+    if (!l || !l->ready)
+        return;
     double at[3][3];
-    int n = l->n;
-    local(at, m, d->x, d->y);
-    if (!ba_flatten(l, o, at, FLAT))
-        l->n = n;
+    for (int j = 0; j < 3; j++) {
+        at[0][j] = m[0][j] - m[2][j] * x;
+        at[1][j] = m[1][j] - m[2][j] * y;
+        at[2][j] = m[2][j];
+    }
+    ba_path_add(out, &l->path, at);
 }
 
-static void raster_fill(ASS_Renderer *r, const struct ba_draw *d, struct ba_bitmap *out)
+static struct ba_path *clean_path(struct ba_scratch *s)
 {
-    struct ba_lines l = {0};
+    s->path.n = s->path.n_ends = 0;
+    return &s->path;
+}
+
+static void raster_fill(ASS_Renderer *r, struct ba_scratch *s, const struct ba_draw *d,
+                        struct ba_bitmap *out)
+{
+    struct ba_path *path = clean_path(s);
     for (int i = 0; i < d->n; i++) {
         struct ba_item *it = &r->items.v[d->first + i];
-        add_outline(&l, &it->shape->o, it->fill, d);
+        add_lod(path, it->lod, it->fill, d->x, d->y);
     }
-    ba_raster(out, &l, d->crop);
-    free(l.v);
+    ba_raster(s, out, d->crop);
 }
 
-static void raster_box(ASS_Renderer *r, const struct ba_draw *d, struct ba_bitmap *out)
+static void raster_box(ASS_Renderer *r, struct ba_scratch *s, const struct ba_draw *d,
+                       struct ba_bitmap *out)
 {
-    struct ba_outline unit = {0};
-    struct ba_lines l = {0};
-    if (ba_outline_rect(&unit, 0, 0, 64, 64)) {
-        for (int i = 0; i < d->n; i++)
-            add_outline(&l, &unit, r->items.v[d->first + i].edge, d);
-    }
-    ba_raster(out, &l, d->crop);
-    ba_outline_free(&unit);
-    free(l.v);
+    float xs[] = {0, 64, 64, 0}, ys[] = {0, 0, 64, 64};
+    int end = 4;
+    struct ba_lod unit = {
+        .path = {.x = xs, .y = ys, .end = &end, .n = 4, .n_ends = 1}, .ready = true,
+    };
+    struct ba_path *path = clean_path(s);
+    for (int i = 0; i < d->n; i++)
+        add_lod(path, &unit, r->items.v[d->first + i].edge, d->x, d->y);
+    ba_raster(s, out, d->crop);
 }
 
 static bool join(struct ba_bitmap *a, struct ba_bitmap *b)
@@ -158,20 +191,20 @@ static bool join(struct ba_bitmap *a, struct ba_bitmap *b)
     return true;
 }
 
-static void raster_border(ASS_Renderer *r, const struct ba_draw *d, struct ba_bitmap *out)
+static void raster_border(ASS_Renderer *r, struct ba_scratch *s, const struct ba_draw *d,
+                          struct ba_bitmap *out)
 {
     struct ba_bitmap side[2] = {0};
     for (int k = 0; k < 2; k++) {
-        struct ba_lines l = {0};
+        struct ba_path *path = clean_path(s);
         for (int i = 0; i < d->n; i++) {
             struct ba_item *it = &r->items.v[d->first + i];
             if (it->stroke && it->stroke->ready)
-                add_outline(&l, &it->stroke->o[k], it->edge, d);
+                add_lod(path, it->edge_lod[k], it->edge, d->x, d->y);
             else if (!k)
-                add_outline(&l, &it->shape->o, it->fill, d);
+                add_lod(path, it->lod, it->fill, d->x, d->y);
         }
-        ba_raster(&side[k], &l, d->crop);
-        free(l.v);
+        ba_raster(s, &side[k], d->crop);
     }
     join(&side[0], &side[1]);
     ba_bitmap_free(&side[1]);
@@ -193,10 +226,11 @@ static double variance(int step)
     return s * s;
 }
 
-static void mask_job(void *ctx, int i)
+static void mask_job(void *ctx, int i, int worker)
 {
     ASS_Renderer *r = ctx;
     const struct ba_draw *d = &r->draws.v[r->mask_jobs.v[i]];
+    struct ba_scratch *s = &r->scratch[worker];
     struct ba_mask *m = d->mask;
     int flags = d->filter.flags;
     bool border = flags & MASK_BORDER, box = flags & MASK_BOX;
@@ -210,16 +244,16 @@ static void mask_job(void *ctx, int i)
     double vx = variance(d->filter.blur_x), vy = variance(d->filter.blur_y);
 
     if (see_fill || cut_edge || cut_shadow || (see_shadow && !edge)) {
-        raster_fill(r, d, &m->fill);
+        raster_fill(r, s, d, &m->fill);
         if (!border || box)
-            ba_bitmap_blur(&m->fill, vx, vy, d->filter.be);
+            ba_bitmap_blur(s, &m->fill, vx, vy, d->filter.be);
     }
     if (see_edge || (edge && see_shadow)) {
         if (box)
-            raster_box(r, d, &m->border);
+            raster_box(r, s, d, &m->border);
         else
-            raster_border(r, d, &m->border);
-        ba_bitmap_blur(&m->border, vx, vy, d->filter.be);
+            raster_border(r, s, d, &m->border);
+        ba_bitmap_blur(s, &m->border, vx, vy, d->filter.be);
     }
 
     if (cut_edge && !in_shadow)
@@ -256,28 +290,27 @@ static void mask_job(void *ctx, int i)
     m->ready = true;
 }
 
-static void clip_job(void *ctx, int i)
+static void clip_job(void *ctx, int i, int worker)
 {
     ASS_Renderer *r = ctx;
     struct ba_clip_mask *m = r->clip_jobs.v[i];
-    struct ba_lines l = {0};
-    if (!ba_flatten(&l, &m->shape->o, m->m, FLAT))
-        l.n = 0;
-    ba_raster(&m->b, &l, m->crop);
-    free(l.v);
+    struct ba_scratch *s = &r->scratch[worker];
+    add_lod(clean_path(s), m->lod, m->m, 0, 0);
+    ba_raster(s, &m->b, m->crop);
     m->ready = true;
 }
 
 void ba_run_jobs(ASS_Renderer *r)
 {
     ba_pool_run(r->pool, stroke_job, r, r->stroke_jobs.n);
+    ba_pool_run(r->pool, lod_job, r, r->lod_jobs.n);
     ba_pool_run(r->pool, mask_job, r, r->mask_jobs.n);
     ba_pool_run(r->pool, clip_job, r, r->clip_jobs.n);
     for (int i = 0; i < r->mask_jobs.n; i++)
         r->mask_bytes += mask_size(r->draws.v[r->mask_jobs.v[i]].mask);
     for (int i = 0; i < r->clip_jobs.n; i++)
         r->mask_bytes += clip_size(r->clip_jobs.v[i]);
-    r->stroke_jobs.n = r->mask_jobs.n = r->clip_jobs.n = 0;
+    r->stroke_jobs.n = r->lod_jobs.n = r->mask_jobs.n = r->clip_jobs.n = 0;
 }
 
 struct ba_clipped *ba_clip_bitmap(ASS_Renderer *r, const struct ba_bitmap *src, uint64_t id,
@@ -304,8 +337,9 @@ struct ba_clipped *ba_clip_bitmap(ASS_Renderer *r, const struct ba_bitmap *src, 
     return c;
 }
 
-static void cut_job(void *ctx, int i)
+static void cut_job(void *ctx, int i, int worker)
 {
+    (void) worker;
     ASS_Renderer *r = ctx;
     struct ba_clipped *c = r->cut_jobs.v[i];
     c->ready = ba_bitmap_mul(&c->b, c->src, &c->clip->b, -c->dx, -c->dy, c->inverse);

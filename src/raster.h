@@ -7,12 +7,41 @@ struct ba_bitmap {
     int x, y, w, h, stride;
 };
 
+struct ba_path {
+    float *x, *y;
+    int *end;
+    int n, cap, n_ends, cap_ends;
+};
+
+struct ba_plane {
+    uint16_t *px;
+    size_t size;
+    int w, h, stride;
+};
+
+struct ba_scratch {
+    struct ba_path path;
+    float *acc;
+    uint8_t *hit;
+    size_t n_acc, n_hit;
+    struct ba_plane planes[2];
+    uint16_t *blank;
+    size_t n_blank;
+};
+
+void ba_path_free(struct ba_path *p);
+bool ba_path_room(struct ba_path *p, int points, int ends);
+bool ba_path_simplify(struct ba_path *out, const struct ba_outline *o, double scale);
+bool ba_path_add(struct ba_path *out, const struct ba_path *p, double m[3][3]);
+void ba_scratch_free(struct ba_scratch *s);
+
 bool ba_bitmap_alloc(struct ba_bitmap *b, int x, int y, int w, int h);
 void ba_bitmap_free(struct ba_bitmap *b);
-bool ba_raster(struct ba_bitmap *b, const struct ba_lines *lines, struct ba_rect crop);
+bool ba_raster(struct ba_scratch *s, struct ba_bitmap *b, struct ba_rect crop);
 void ba_bitmap_max(struct ba_bitmap *dst, const struct ba_bitmap *src);
 void ba_bitmap_cut(struct ba_bitmap *dst, const struct ba_bitmap *hole);
 bool ba_bitmap_shift(struct ba_bitmap *out, const struct ba_bitmap *src, double dx, double dy);
 bool ba_bitmap_mul(struct ba_bitmap *out, const struct ba_bitmap *a,
                    const struct ba_bitmap *clip, int dx, int dy, bool inverse);
-bool ba_bitmap_blur(struct ba_bitmap *b, double var_x, double var_y, int be);
+bool ba_bitmap_blur(struct ba_scratch *s, struct ba_bitmap *b, double var_x, double var_y,
+                    int be);
