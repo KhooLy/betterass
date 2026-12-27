@@ -2,15 +2,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "cpu.h"
 #include "raster.h"
-
-#if defined(__x86_64__) && defined(__GLIBC__)
-#define SIMD __attribute__((target_clones("avx2", "default")))
-#else
-#define SIMD
-#endif
-
-#define INLINE static inline __attribute__((always_inline))
+#include "sys.h"
 
 #define ALIGN 64
 #define BAND_CELLS (1 << 16)
@@ -26,8 +20,7 @@ static int align_up(int v, int a)
 
 static void *alloc_aligned(size_t size)
 {
-    void *p;
-    return posix_memalign(&p, ALIGN, (size + ALIGN - 1) & ~(size_t) (ALIGN - 1)) ? NULL : p;
+    return ba_aligned_alloc(ALIGN, (size + ALIGN - 1) & ~(size_t) (ALIGN - 1));
 }
 
 bool ba_bitmap_alloc(struct ba_bitmap *b, int x, int y, int w, int h)
@@ -49,7 +42,7 @@ bool ba_bitmap_alloc(struct ba_bitmap *b, int x, int y, int w, int h)
 
 void ba_bitmap_free(struct ba_bitmap *b)
 {
-    free(b->px);
+    ba_aligned_free(b->px);
     *b = (struct ba_bitmap) {0};
 }
 
@@ -176,8 +169,8 @@ typedef int32_t ivec4 __attribute__((vector_size(16)));
 static vec4 running_sum(vec4 v, float *sum)
 {
     vec4 zero = {0};
-    v += __builtin_shuffle(zero, v, (ivec4) {0, 4, 5, 6});
-    v += __builtin_shuffle(zero, v, (ivec4) {0, 1, 4, 5});
+    v += __builtin_shufflevector(zero, v, 0, 4, 5, 6);
+    v += __builtin_shufflevector(zero, v, 0, 1, 4, 5);
     v += *sum;
     *sum = v[3];
     return v;
@@ -226,7 +219,7 @@ static void resolve_row(uint8_t *dst, float *acc, uint8_t *hit, int w)
 static bool band_room(struct ba_scratch *s, size_t acc, size_t hit)
 {
     if (acc > s->n_acc) {
-        free(s->acc);
+        ba_aligned_free(s->acc);
         s->acc = alloc_aligned(acc * sizeof(float));
         s->n_acc = s->acc ? acc : 0;
         if (s->acc)
@@ -267,7 +260,7 @@ INLINE int32_t weigh_step(struct step *s, int i, float x0, float x1, float dy)
     return right > 1;
 }
 
-SIMD static void split_edges(struct edges *restrict e, float w, float h, int n)
+KERNEL("avx2", void, split_edges, (struct edges *restrict e, float w, float h, int n), (e, w, h, n))
 {
     int32_t last = h - 1;
     for (int i = 0; i < n; i++) {
@@ -353,7 +346,9 @@ static void add_edges(struct band *b, struct edges *e, struct edges *cut, int n)
     add_pieces(b, cut, n_cut);
 }
 
-SIMD static void subtract(float *restrict d, const float *restrict s, float v, int n)
+KERNEL("avx2", void, subtract,
+       (float *restrict d, const float *restrict s, float v, int n),
+       (d, s, v, n))
 {
     for (int i = 0; i < n; i++)
         d[i] = s[i] - v;
@@ -385,7 +380,7 @@ static void add_path(struct band *band, const struct ba_path *p, float dx, float
 
 #define LANES 8
 
-SIMD static void extent(const float *v, int n, float *low, float *high)
+KERNEL("avx2", void, extent, (const float *v, int n, float *low, float *high), (v, n, low, high))
 {
     float lo[LANES], hi[LANES];
     for (int k = 0; k < LANES; k++) {
@@ -475,27 +470,29 @@ static uint8_t *pixel(const struct ba_bitmap *b, int x, int y)
     return b->px + (size_t) (y - b->y) * b->stride + (x - b->x);
 }
 
-SIMD static void max_row(uint8_t *restrict d, const uint8_t *restrict s, int n)
+KERNEL("avx2", void, max_row, (uint8_t *restrict d, const uint8_t *restrict s, int n), (d, s, n))
 {
     for (int i = 0; i < n; i++)
         d[i] = d[i] > s[i] ? d[i] : s[i];
 }
 
-SIMD static void cut_row(uint8_t *restrict d, const uint8_t *restrict s, int n)
+KERNEL("avx2", void, cut_row, (uint8_t *restrict d, const uint8_t *restrict s, int n), (d, s, n))
 {
     for (int i = 0; i < n; i++)
         d[i] = d[i] > s[i] ? d[i] - (s[i] >> 1) : 0;
 }
 
-SIMD static void mul_row(uint8_t *restrict d, const uint8_t *restrict a,
-                         const uint8_t *restrict b, int n, uint8_t flip)
+KERNEL("avx2", void, mul_row,
+       (uint8_t *restrict d, const uint8_t *restrict a, const uint8_t *restrict b, int n, uint8_t flip),
+       (d, a, b, n, flip))
 {
     for (int i = 0; i < n; i++)
         d[i] = (uint16_t) (a[i] * (uint8_t) (b[i] ^ flip) + 255) >> 8;
 }
 
-SIMD static bool row_within(const uint8_t *restrict a, const uint8_t *restrict b, int n,
-                            uint8_t slack)
+KERNEL("avx2", bool, row_within,
+       (const uint8_t *restrict a, const uint8_t *restrict b, int n, uint8_t slack),
+       (a, b, n, slack))
 {
     uint8_t over = 0;
     for (int i = 0; i < n; i++) {
@@ -584,7 +581,7 @@ static bool plane_size(struct ba_plane *p, int w, int h)
     p->stride = align_up(w, 32) + 64;
     size_t need = (size_t) p->stride * h;
     if (need > p->size) {
-        free(p->px);
+        ba_aligned_free(p->px);
         p->px = alloc_aligned(need * 2);
         p->size = p->px ? need : 0;
     }
@@ -715,7 +712,7 @@ static void swap_planes(struct blur *b)
     b->q = t;
 }
 
-SIMD static bool grow_across(struct blur *b)
+KERNEL("avx2", bool, grow_across, (struct blur *b), (b))
 {
     int w = b->p->w, h = b->p->h;
     if (!next_plane(b, w * 2, h))
@@ -726,7 +723,7 @@ SIMD static bool grow_across(struct blur *b)
     return true;
 }
 
-SIMD static bool grow_down(struct blur *b)
+KERNEL("avx2", bool, grow_down, (struct blur *b), (b))
 {
     int w = b->p->w, h = b->p->h;
     if (!next_plane(b, w, h * 2))
@@ -760,7 +757,7 @@ INLINE void grow_patch(uint8_t *restrict d, const uint16_t *near, const uint16_t
     narrow(d, wide, 2 * PATCH);
 }
 
-SIMD static bool grow_out(struct blur *b, struct ba_bitmap *out)
+KERNEL("avx2", bool, grow_out, (struct blur *b, struct ba_bitmap *out), (b, out))
 {
     int w = b->p->w, h = b->p->h, patches = (w + PATCH - 1) / PATCH;
     if (!next_plane(b, 4 * patches, 1))
@@ -968,7 +965,7 @@ INLINE void finish_row(const struct strip *s, int y)
     }
 }
 
-SIMD static void filter_strip(struct strip *s)
+KERNEL("avx2", void, filter_strip, (struct strip *s), (s))
 {
     int r = s->ky->r;
     for (int y = 0; y < s->h + r; y++) {
@@ -1011,13 +1008,13 @@ static bool convolve(struct blur *b, const struct image *in, double var_x, doubl
     return true;
 }
 
-SIMD static void store(struct ba_bitmap *out, const struct ba_plane *p)
+KERNEL("avx2", void, store, (struct ba_bitmap *out, const struct ba_plane *p), (out, p))
 {
     for (int y = 0; y < out->h; y++)
         narrow(out->px + (size_t) y * out->stride, plane_row(p, y), out->w);
 }
 
-SIMD static bool soften(struct blur *b)
+KERNEL("avx2", bool, soften, (struct blur *b), (b))
 {
     int w = b->p->w, h = b->p->h;
     if (!next_plane(b, w, h))
@@ -1058,7 +1055,7 @@ struct ba_soft ba_soft(double var_x, double var_y, int be)
     return s;
 }
 
-SIMD static void scale_by(float *v, float k, int n)
+KERNEL("avx2", void, scale_by, (float *v, float k, int n), (v, k, n))
 {
     for (int i = 0; i < n; i++)
         v[i] *= k;
@@ -1118,11 +1115,11 @@ bool ba_bitmap_blur(struct ba_scratch *s, struct ba_bitmap *b, const struct ba_s
 void ba_scratch_free(struct ba_scratch *s)
 {
     ba_path_free(&s->path);
-    free(s->acc);
+    ba_aligned_free(s->acc);
     free(s->hit);
-    free(s->planes[0].px);
-    free(s->planes[1].px);
+    ba_aligned_free(s->planes[0].px);
+    ba_aligned_free(s->planes[1].px);
     free(s->blank);
-    free(s->ring);
+    ba_aligned_free(s->ring);
     free(s->pts);
 }

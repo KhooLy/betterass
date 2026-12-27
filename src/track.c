@@ -12,6 +12,7 @@
 #include "index.h"
 #include "lib.h"
 #include "sheet.h"
+#include "sys.h"
 #include "num.h"
 
 enum {
@@ -387,7 +388,7 @@ static bool parse_event(ASS_Track *track, ASS_Event *event, char *p, int skip)
             size_t len = strlen(p);
             while (len && strchr("\r\t ", p[len - 1]))
                 len--;
-            event->Text = strndup(p, len);
+            event->Text = ba_strndup(p, len);
             event->Duration -= event->Start;
             if (event->Text)
                 ba_sheet_adopt(event);
@@ -609,7 +610,7 @@ static void info_line(ASS_Track *track, char *s)
         s += 9;
         s += strspn(s, " \t\n\v\f\r");
         free(track->Language);
-        track->Language = strndup(s, 2);
+        track->Language = ba_strndup(s, 2);
     } else if (starts(s, "ScriptType:")) {
         script_type(track, s + 11);
         hdr = HDR_SCRIPTTYPE;
@@ -815,7 +816,7 @@ void ass_process_force_style(ASS_Track *track)
 {
     for (char **s = track->library->overrides; s && *s; s++) {
         const char *eq = strrchr(*s, '=');
-        char *name = eq ? strndup(*s, eq - *s) : NULL;
+        char *name = eq ? ba_strndup(*s, eq - *s) : NULL;
         if (!name)
             continue;
         const char *value = eq + 1;
@@ -1092,7 +1093,7 @@ static char *recode(ASS_Library *lib, char *data, size_t size, const char *codep
 
 static char *read_whole(ASS_Library *lib, const char *path, size_t *size)
 {
-    FILE *f = fopen(path, "rb");
+    FILE *f = ba_fopen(path);
     if (!f) {
         ba_msg(lib, 2, "Cannot open '%s'", path);
         return NULL;

@@ -2,15 +2,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "cpu.h"
 #include "raster.h"
 
 #define DETAIL 0.06
-
-#if defined(__x86_64__) && defined(__GLIBC__)
-#define SIMD __attribute__((target_clones("avx2,fma", "default")))
-#else
-#define SIMD
-#endif
 
 void ba_path_free(struct ba_path *p)
 {
@@ -45,8 +40,9 @@ bool ba_path_room(struct ba_path *p, int points, int ends)
 
 #define LANES 8
 
-SIMD static int farthest(const float *restrict x, const float *restrict y, int a, int b,
-                         float *worst)
+KERNEL("avx2,fma", int, farthest,
+       (const float *restrict x, const float *restrict y, int a, int b, float *worst),
+       (x, y, a, b, worst))
 {
     float dx = x[b] - x[a], dy = y[b] - y[a], len = dx * dx + dy * dy;
     float ux = len > 0 ? dx / len : 0, uy = len > 0 ? dy / len : 0;
@@ -181,8 +177,9 @@ bool ba_path_simplify(struct ba_path *out, const struct ba_outline *o, double sc
     return ok;
 }
 
-SIMD static void affine(float *restrict ox, float *restrict oy, const float *restrict x,
-                        const float *restrict y, const float *m, int n)
+KERNEL("avx2,fma", void, affine,
+       (float *restrict ox, float *restrict oy, const float *restrict x, const float *restrict y, const float *m, int n),
+       (ox, oy, x, y, m, n))
 {
     float a = m[0], b = m[1], c = m[2], d = m[3], e = m[4], f = m[5];
     for (int i = 0; i < n; i++) {

@@ -1,11 +1,11 @@
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 #include <zlib.h>
 
 #include "sheet.h"
+#include "sys.h"
 
 #define HEAD_SIZE 4096
 #define PEEK_MS 600
@@ -197,7 +197,7 @@ static struct ba_unpacker *start(ASS_Track *track)
     pthread_cond_init(&u->wake, NULL);
     u->tail = &u->head;
     u->now = LLONG_MIN;
-    long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+    int cpus = ba_cpus();
     for (int i = 0; i < 4 && i < cpus; i++) {
         if (pthread_create(&u->threads[i], NULL, unpack_loop, u))
             break;

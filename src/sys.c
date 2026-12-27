@@ -1,0 +1,120 @@
+#include <dirent.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include "sys.h"
+
+char *ba_strndup(const char *s, size_t n)
+{
+    size_t len = 0;
+    while (len < n && s[len])
+        len++;
+    char *copy = malloc(len + 1);
+    if (!copy)
+        return NULL;
+    memcpy(copy, s, len);
+    copy[len] = 0;
+    return copy;
+}
+
+double ba_clock_ms(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1e3 + t.tv_nsec / 1e6;
+}
+
+#ifdef _WIN32
+
+#include <malloc.h>
+#include <windows.h>
+
+int ba_cpus(void)
+{
+    SYSTEM_INFO info;
+    GetSystemInfo(&info);
+    return info.dwNumberOfProcessors;
+}
+
+void *ba_aligned_alloc(size_t align, size_t size)
+{
+    return _aligned_malloc(size, align);
+}
+
+void ba_aligned_free(void *p)
+{
+    _aligned_free(p);
+}
+
+static wchar_t *widen(const char *s)
+{
+    int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
+    wchar_t *w = n > 0 ? malloc(n * sizeof(wchar_t)) : NULL;
+    if (w)
+        MultiByteToWideChar(CP_UTF8, 0, s, -1, w, n);
+    return w;
+}
+
+FILE *ba_fopen(const char *path)
+{
+    wchar_t *w = widen(path);
+    FILE *f = w ? _wfopen(w, L"rb") : NULL;
+    free(w);
+    return f;
+}
+
+void ba_list_dir(const char *path, void (*visit)(void *ctx, const char *name), void *ctx)
+{
+    wchar_t *w = widen(path);
+    _WDIR *dir = w ? _wopendir(w) : NULL;
+    free(w);
+    if (!dir)
+        return;
+    struct _wdirent *ent;
+    while ((ent = _wreaddir(dir))) {
+        char name[1024];
+        if (WideCharToMultiByte(CP_UTF8, 0, ent->d_name, -1, name, sizeof(name), NULL, NULL) > 0)
+            visit(ctx, name);
+    }
+    _wclosedir(dir);
+}
+
+#else
+
+#include <unistd.h>
+
+int ba_cpus(void)
+{
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return n < 1 ? 1 : n;
+}
+
+void *ba_aligned_alloc(size_t align, size_t size)
+{
+    void *p;
+    return posix_memalign(&p, align, size) ? NULL : p;
+}
+
+void ba_aligned_free(void *p)
+{
+    free(p);
+}
+
+FILE *ba_fopen(const char *path)
+{
+    return fopen(path, "rb");
+}
+
+void ba_list_dir(const char *path, void (*visit)(void *ctx, const char *name), void *ctx)
+{
+    DIR *dir = opendir(path);
+    if (!dir)
+        return;
+    struct dirent *ent;
+    while ((ent = readdir(dir)))
+        visit(ctx, ent->d_name);
+    closedir(dir);
+}
+
+#endif

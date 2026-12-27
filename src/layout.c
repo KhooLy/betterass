@@ -542,10 +542,10 @@ static int32_t span_width(const struct layout *t, int from, int to)
 
 static void wrap(struct layout *t, double width)
 {
-    ASS_Renderer *r = t->r;
     struct ba_desk *desk = t->desk;
     desk->breaks.n = 0;
 #ifdef BA_UNIBREAK
+    ASS_Renderer *r = t->r;
     if ((r->track->parser_priv->features & 1u << ASS_FEATURE_WRAP_UNICODE) &&
         ba_vec_reserve(&desk->breaks, t->n, 1)) {
         set_linebreaks_utf32(desk->text.v, t->n, r->track->Language, desk->breaks.v);

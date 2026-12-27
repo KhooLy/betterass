@@ -13,6 +13,12 @@ deps = [
 flags = ['-D_GNU_SOURCE', '-Wno-missing-field-initializers']
 flags += cc.get_supported_arguments('-fno-trapping-math', '-fno-math-errno')
 
+system = host_machine.system()
+if system == 'windows' and cc.get_id() == 'gcc'
+    unaligned = '-Wa,-muse-unaligned-vector-move'
+    flags += cc.links('int main(void) { return 0; }', args: unaligned) ? unaligned : '-DBA_NO_AVX2'
+endif
+
 fontconfig = dependency('fontconfig', required: false)
 if fontconfig.found()
     deps += fontconfig
@@ -44,7 +50,7 @@ link_args = cc.get_supported_link_arguments('-Wl,--version-script=' + map)
 betterass = library(name,
     'src/eval.c', 'src/font.c', 'src/index.c', 'src/layout.c', 'src/library.c', 'src/map.c', 'src/mask.c',
     'src/mosaic.c', 'src/num.c', 'src/outline.c', 'src/path.c', 'src/pool.c', 'src/program.c',
-    'src/raster.c', 'src/render.c', 'src/sheet.c', 'src/sketch.c', 'src/track.c', gpu_src,
+    'src/raster.c', 'src/render.c', 'src/sheet.c', 'src/sketch.c', 'src/sys.c', 'src/track.c', gpu_src,
     include_directories: [inc, include_directories('src')],
     dependencies: deps, c_args: flags, link_args: link_args, link_depends: 'src/exports.map',
     version: name == 'ass' ? '9.4.1' : '0.1.0', soversion: name == 'ass' ? '9' : '0',

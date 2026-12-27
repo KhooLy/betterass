@@ -2,11 +2,10 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
-#include <unistd.h>
 
 #include "index.h"
 #include "render.h"
+#include "sys.h"
 
 #define SHAPE_LIMIT 20000
 #define MASK_LIMIT ((size_t) 160 << 20)
@@ -346,17 +345,10 @@ static void clear_desks(ASS_Renderer *r, bool ahead)
     }
 }
 
-static double clock_ms(void)
-{
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return t.tv_sec * 1e3 + t.tv_nsec / 1e6;
-}
-
 static void prepare_event(void *ctx, int i, int worker)
 {
     ASS_Renderer *r = ctx;
-    if (clock_ms() > r->ahead_until)
+    if (ba_clock_ms() > r->ahead_until)
         return;
     __atomic_add_fetch(&r->ahead_done, 1, __ATOMIC_RELAXED);
     ASS_Event *e = &r->track->events[r->track->parser_priv->index.order[r->ahead_at + i]];
@@ -383,7 +375,7 @@ static void prepare_ahead(ASS_Renderer *r, double began)
     r->ahead_for = x->generation;
     if (r->ahead_at < from || r->ahead_at > to)
         r->ahead_at = from;
-    double now = clock_ms(), room = FRAME_BUDGET - (now - began);
+    double now = ba_clock_ms(), room = FRAME_BUDGET - (now - began);
     if (r->ahead_at == to || room <= 0)
         return;
     r->ahead_until = now + (room < AHEAD_BUDGET ? room : AHEAD_BUDGET);
@@ -1029,7 +1021,7 @@ static bool start_frame(ASS_Renderer *r, ASS_Track *track, long long now)
 
 ASS_Image *ass_render_frame(ASS_Renderer *r, ASS_Track *track, long long now, int *change)
 {
-    double began = clock_ms();
+    double began = ba_clock_ms();
     r->cur_images = !r->cur_images;
     r->images[r->cur_images].n = r->marks[r->cur_images].n = 0;
     drop_pictures(r, r->cur_images);
@@ -1100,7 +1092,7 @@ ASS_Renderer *ass_renderer_init(ASS_Library *lib)
     r->set.shaper = ASS_SHAPING_COMPLEX;
     r->shape_limit = SHAPE_LIMIT;
     r->mask_limit = MASK_LIMIT;
-    long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+    int cpus = ba_cpus();
     r->threads = r->pool_threads = 1;
     ass_set_threads(r, cpus < 4 ? cpus : 4);
     ba_mask_maps(r);
@@ -1331,6 +1323,13 @@ void ass_get_available_font_providers(ASS_Library *lib, ASS_DefaultFontProvider 
     (void) lib;
     static const ASS_DefaultFontProvider list[] = {
         ASS_FONTPROVIDER_NONE, ASS_FONTPROVIDER_AUTODETECT,
+#if defined(_WIN32)
+        ASS_FONTPROVIDER_DIRECTWRITE,
+#elif defined(__APPLE__)
+        ASS_FONTPROVIDER_CORETEXT,
+#elif defined(__ANDROID__)
+        ASS_FONTPROVIDER_ANDROID,
+#endif
 #ifdef BA_FONTCONFIG
         ASS_FONTPROVIDER_FONTCONFIG,
 #endif
