@@ -399,7 +399,32 @@ KERNEL("avx2", void, subtract,
         d[i] = s[i] - v;
 }
 
-static void add_path(struct band *band, const struct ba_path *p, float dx, float dy)
+static int drop_unseen(struct edges *e, float w, float h, int n)
+{
+    int kept = 0, wall = -1;
+    for (int i = 0; i < n; i++) {
+        float x0 = e->x0[i], y0 = e->y0[i], x1 = e->x1[i], y1 = e->y1[i];
+        if ((y0 <= 0 && y1 <= 0) || (y0 >= h && y1 >= h) || (x0 >= w && x1 >= w))
+            continue;
+        if (x0 <= 0 && x1 <= 0) {
+            x0 = x1 = 0;
+            y0 = lesser(greater(y0, 0), h);
+            y1 = lesser(greater(y1, 0), h);
+            if (wall >= 0 && e->y1[wall] == y0) {
+                e->y1[wall] = y1;
+                continue;
+            }
+            wall = kept;
+        }
+        e->x0[kept] = x0;
+        e->y0[kept] = y0;
+        e->x1[kept] = x1;
+        e->y1[kept++] = y1;
+    }
+    return kept;
+}
+
+static void add_path(struct band *band, const struct ba_path *p, float dx, float dy, bool cut_off)
 {
     struct edges e, cut;
     for (int from = 0, c = 0; from < p->n; from += EDGES) {
@@ -419,6 +444,8 @@ static void add_path(struct band *band, const struct ba_path *p, float dx, float
             e.x0[start - from] = p->x[p->end[c] - 1] - dx;
             e.y0[start - from] = p->y[p->end[c] - 1] - dy;
         }
+        if (cut_off)
+            n = drop_unseen(&e, band->w, band->h, n);
         add_edges(band, &e, &cut, n);
     }
 }
@@ -478,7 +505,9 @@ bool ba_raster(struct ba_scratch *s, struct ba_bitmap *b, struct ba_rect crop)
     band.hit = s->hit;
     for (int y = 0; y < b->h; y += rows) {
         band.h = b->h - y < rows ? b->h - y : rows;
-        add_path(&band, &s->path, x0, y0 + y);
+        bool cut_off = at[0] < x0 || at[1] < y0 + y || at[2] > x1 ||
+                       at[3] > y0 + y + band.h;
+        add_path(&band, &s->path, x0, y0 + y, cut_off);
         resolve_rows(b, &band, y);
     }
     return true;
