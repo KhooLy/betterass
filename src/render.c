@@ -16,6 +16,7 @@
 #define PROGRAM_LIMIT 20000
 #define KEEP_FRAMES 16
 #define KEEP_BRIEF 2
+#define SWEEPS 9
 #define SPARE_FRAMES 64
 #define FORGET_FRAMES 240
 #define BATCH 8
@@ -909,6 +910,30 @@ static int compare_frames(const ASS_Renderer *r)
     return diff;
 }
 
+struct sweep {
+    ASS_Renderer *r;
+    uint32_t age;
+    size_t freed[4];
+};
+
+static void sweep_map(void *ctx, int i, int worker)
+{
+    (void) worker;
+    struct sweep *s = ctx;
+    ASS_Renderer *r = s->r;
+    struct ba_map *maps[SWEEPS] = {
+        &r->masks, &r->rims, &r->clips, &r->clipped,
+        &r->shapes, &r->strokes, &r->lods, &r->shaped, &r->programs,
+    };
+    if (i < 4) {
+        s->freed[i] = ba_map_tidy_brief(maps[i], r->frame, s->age, KEEP_BRIEF, 2);
+        return;
+    }
+    uint32_t limit = maps[i] == &r->programs ? PROGRAM_LIMIT : r->shape_limit, n = maps[i]->n;
+    uint32_t age = n > limit ? KEEP_FRAMES : n > limit / 2 ? 8 * KEEP_FRAMES : FORGET_FRAMES;
+    ba_map_tidy(maps[i], r->frame, age, 64);
+}
+
 static void trim_caches(ASS_Renderer *r)
 {
     if (r->stale) {
@@ -933,10 +958,10 @@ static void trim_caches(ASS_Renderer *r)
     }
     uint32_t age = r->mask_bytes > r->mask_limit / 2 ? KEEP_FRAMES :
                    r->mask_bytes > r->mask_limit / 4 ? 4 * KEEP_FRAMES : 6 * KEEP_FRAMES;
-    r->mask_bytes -= ba_map_tidy_brief(&r->masks, r->frame, age, KEEP_BRIEF, 2);
-    r->mask_bytes -= ba_map_tidy_brief(&r->rims, r->frame, age, KEEP_BRIEF, 2);
-    r->mask_bytes -= ba_map_tidy_brief(&r->clips, r->frame, age, KEEP_BRIEF, 2);
-    r->mask_bytes -= ba_map_tidy_brief(&r->clipped, r->frame, age, KEEP_BRIEF, 2);
+    struct sweep sweep = {r, age};
+    ba_pool_run(r->pool, sweep_map, &sweep, SWEEPS);
+    for (int i = 0; i < 4; i++)
+        r->mask_bytes -= sweep.freed[i];
     if (r->mask_bytes > r->mask_limit) {
         r->mask_bytes = ba_map_trim(&r->masks, r->mask_limit / 2, r->frame);
         r->mask_bytes += ba_map_trim(&r->rims, r->mask_limit / 8, r->frame);
@@ -946,14 +971,6 @@ static void trim_caches(ASS_Renderer *r)
     }
     if (r->frame % SPARE_FRAMES == 0)
         ba_spare_tidy();
-    struct ba_map *small[] = {
-        &r->shapes, &r->strokes, &r->lods, &r->shaped, &r->programs,
-    };
-    for (int i = 0; i < 5; i++) {
-        uint32_t limit = i < 4 ? r->shape_limit : PROGRAM_LIMIT, n = small[i]->n;
-        age = n > limit ? KEEP_FRAMES : n > limit / 2 ? 8 * KEEP_FRAMES : FORGET_FRAMES;
-        ba_map_tidy(small[i], r->frame, age, 64);
-    }
     tidy_kept(r);
 }
 
