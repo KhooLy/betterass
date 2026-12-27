@@ -18,7 +18,7 @@ struct ba_pool {
     pthread_cond_t wake, idle;
     unsigned round;
     int busy;
-    bool quit;
+    bool open, quit;
     ba_job job;
     void *ctx;
     int n;
@@ -46,6 +46,9 @@ static void *work(void *arg)
         if (p->quit)
             break;
         seen = p->round;
+        if (!p->open)
+            continue;
+        p->busy++;
         pthread_mutex_unlock(&p->lock);
         drain(p, self->id);
         pthread_mutex_lock(&p->lock);
@@ -104,12 +107,16 @@ void ba_pool_run(struct ba_pool *p, ba_job job, void *ctx, int n)
     p->ctx = ctx;
     p->n = n;
     atomic_store(&p->next, 0);
-    p->busy = p->n_threads;
+    p->open = true;
     p->round++;
-    pthread_cond_broadcast(&p->wake);
+    if (n > p->n_threads)
+        pthread_cond_broadcast(&p->wake);
+    for (int i = 1; n <= p->n_threads && i < n; i++)
+        pthread_cond_signal(&p->wake);
     pthread_mutex_unlock(&p->lock);
     drain(p, 0);
     pthread_mutex_lock(&p->lock);
+    p->open = false;
     while (p->busy)
         pthread_cond_wait(&p->idle, &p->lock);
     pthread_mutex_unlock(&p->lock);
