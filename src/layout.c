@@ -1295,12 +1295,6 @@ static bool add_item(struct drawer *d, const struct ba_cell *c, const struct ba_
     }
     cover(&d->box, it.fill, shape->box.x0 - grow[0], shape->box.y0 - grow[1],
           shape->box.x1 + grow[0], shape->box.y1 + grow[1]);
-    double sigma = fmin(blur_sigma(d->cur->filter.blur_x), blur_sigma(d->cur->filter.blur_y));
-    it.lod = ba_find_lod(desk, shape->id, 0, &shape->o, pixel_scale(it.fill, shape->box, sigma));
-    for (int k = 0; it.stroke && k < 2; k++) {
-        double scale = pixel_scale(it.fill, shape->box, sigma) / fmin(it.stroke->sx, it.stroke->sy);
-        it.edge_lod[k] = ba_find_lod(desk, it.stroke->id, k, &it.stroke->o[k], scale);
-    }
     struct ba_item *slot = ba_push(&desk->items);
     if (!slot)
         return false;
@@ -1335,6 +1329,23 @@ static bool fit_crop(struct drawer *d)
     return true;
 }
 
+static void pick_lods(struct ba_desk *desk, const struct ba_draw *w)
+{
+    double sigma = fmin(blur_sigma(w->filter.blur_x), blur_sigma(w->filter.blur_y));
+    for (int i = 0; i < w->n; i++) {
+        struct ba_item *it = &desk->items.v[w->first + i];
+        double scale = pixel_scale(it->fill, it->shape->box, sigma);
+        it->lod = ba_find_lod(desk, it->shape->id, 0, &it->shape->o, scale);
+        if (!it->stroke)
+            continue;
+        scale /= fmin(it->stroke->sx, it->stroke->sy);
+        for (int k = 0; k < 2; k++) {
+            if (!it->stroke->ready || it->stroke->o[k].n_pts)
+                it->edge_lod[k] = ba_find_lod(desk, it->stroke->id, k, &it->stroke->o[k], scale);
+        }
+    }
+}
+
 static void finish_draw(struct drawer *d)
 {
     ASS_Renderer *r = d->t->r;
@@ -1342,6 +1353,8 @@ static void finish_draw(struct drawer *d)
     struct ba_draw *w = d->cur;
     if (!w)
         return;
+    if (desk->ahead)
+        pick_lods(desk, w);
     if (!w->n || desk->ahead || !fit_crop(d)) {
         desk->items.n = w->first;
         desk->draws.n--;
@@ -1361,6 +1374,7 @@ static void finish_draw(struct drawer *d)
     bool fresh;
     w->mask = ba_map_get(&r->masks, desk->key.v, desk->key.n, r->frame, &fresh);
     if (fresh) {
+        pick_lods(desk, w);
         w->mask->id = ba_new_id(r);
         w->fresh = true;
         ba_map_publish(&r->masks, w->mask);
