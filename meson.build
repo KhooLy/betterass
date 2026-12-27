@@ -29,21 +29,32 @@ if iconv.found()
 endif
 
 gpu_src = []
-placebo = dependency('libplacebo', version: '>=7', required: false)
+placebo = dependency('libplacebo', version: '>=7', required: get_option('gpu'))
 if placebo.found()
     deps += placebo
     gpu_src = files('src/gpu.c')
 endif
 
 inc = include_directories('include', 'include/ass')
-betterass = library('betterass',
+name = get_option('libass-name') ? 'ass' : 'betterass'
+map = meson.current_source_dir() / 'src/exports.map'
+link_args = cc.get_supported_link_arguments('-Wl,--version-script=' + map)
+
+betterass = library(name,
     'src/eval.c', 'src/font.c', 'src/layout.c', 'src/library.c', 'src/map.c', 'src/mask.c',
-    'src/mosaic.c', 'src/num.c', 'src/outline.c', 'src/path.c', 'src/pool.c', 'src/program.c', 'src/raster.c',
-    'src/render.c', 'src/sheet.c', 'src/sketch.c', 'src/track.c', gpu_src,
+    'src/mosaic.c', 'src/num.c', 'src/outline.c', 'src/path.c', 'src/pool.c', 'src/program.c',
+    'src/raster.c', 'src/render.c', 'src/sheet.c', 'src/sketch.c', 'src/track.c', gpu_src,
     include_directories: [inc, include_directories('src')],
-    dependencies: deps, c_args: flags, install: true)
+    dependencies: deps, c_args: flags, link_args: link_args, link_depends: 'src/exports.map',
+    version: name == 'ass' ? '9.4.1' : '0.1.0', soversion: name == 'ass' ? '9' : '0',
+    install: true)
 gpu = placebo.found()
 betterass_dep = declare_dependency(include_directories: inc, link_with: betterass)
+
+install_headers('include/ass/ass.h', 'include/ass/ass_types.h', subdir: 'ass')
 if gpu
     install_headers('include/ass/ass_gpu.h', subdir: 'ass')
 endif
+import('pkgconfig').generate(betterass, name: 'lib' + name, filebase: 'lib' + name,
+    version: name == 'ass' ? '0.17.5' : meson.project_version(),
+    description: 'ASS/SSA subtitle renderer')

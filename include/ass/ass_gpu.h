@@ -15,5 +15,6 @@ ASS_GPU *ass_gpu_create(pl_gpu gpu);
 void ass_gpu_destroy(ASS_GPU *g);
 bool ass_gpu_draw(ASS_GPU *g, const ASS_Scene *scene, pl_tex *atlas, ASS_GPUPlace *places);
 uint64_t ass_gpu_elapsed(ASS_GPU *g);
+bool ass_gpu_behind(ASS_GPU *g);
 
 #endif
