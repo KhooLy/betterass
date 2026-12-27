@@ -35,6 +35,18 @@ if iconv.found()
     flags += '-DBA_ICONV'
 endif
 
+sysfont = 'src/sysfont_none.c'
+if system == 'windows'
+    sysfont = 'src/sysfont_windows.c'
+    deps += cc.find_library('gdi32')
+elif system in ['darwin', 'ios', 'tvos']
+    sysfont = 'src/sysfont_apple.c'
+    deps += dependency('appleframeworks', modules: ['CoreFoundation', 'CoreText'])
+elif system == 'android'
+    sysfont = 'src/sysfont_android.c'
+    deps += cc.find_library('dl')
+endif
+
 gpu_src = []
 placebo = dependency('libplacebo', version: '>=7', required: get_option('gpu'))
 if placebo.found()
@@ -50,7 +62,8 @@ link_args = cc.get_supported_link_arguments('-Wl,--version-script=' + map)
 betterass = library(name,
     'src/eval.c', 'src/font.c', 'src/index.c', 'src/layout.c', 'src/library.c', 'src/map.c', 'src/mask.c',
     'src/mosaic.c', 'src/num.c', 'src/outline.c', 'src/path.c', 'src/pool.c', 'src/program.c',
-    'src/raster.c', 'src/render.c', 'src/sheet.c', 'src/sketch.c', 'src/sys.c', 'src/track.c', gpu_src,
+    'src/raster.c', 'src/render.c', 'src/sheet.c', 'src/sketch.c', 'src/sys.c', sysfont, 'src/track.c',
+    gpu_src,
     include_directories: [inc, include_directories('src')],
     dependencies: deps, c_args: flags, link_args: link_args, link_depends: 'src/exports.map',
     version: name == 'ass' ? '9.4.1' : '0.1.0', soversion: name == 'ass' ? '9' : '0',

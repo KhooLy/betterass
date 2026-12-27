@@ -12,6 +12,8 @@ Experimental. Output is meant to look the same as libass, not to match it bit fo
 
 Needs meson, FreeType, HarfBuzz, FriBidi and zlib. Fontconfig, libunibreak, iconv and libplacebo are used when found.
 
+System fonts come from DirectWrite on Windows, CoreText on macOS and iOS, the font matcher on Android 10+, and Fontconfig elsewhere.
+
 ```
 meson setup build
 ninja -C build

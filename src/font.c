@@ -1,4 +1,3 @@
-#include <dirent.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,6 +18,8 @@
 #endif
 
 #include "font.h"
+#include "sys.h"
+#include "sysfont.h"
 
 #define MAX_NAMES 100
 
@@ -37,6 +38,7 @@ struct entry {
     const struct ba_font_blob *blob;
     FT_Face probe;
     int uid;
+    unsigned search;
 #ifdef BA_FONTCONFIG
     FcPattern *pattern;
 #endif
@@ -53,6 +55,9 @@ struct ba_fonts {
     struct ba_font **fonts;
     int n_fonts;
     hb_font_funcs_t *funcs;
+    struct ba_sysfont *sys;
+    struct names searched;
+    unsigned search;
 #ifdef BA_FONTCONFIG
     FcConfig *fc;
     pthread_t sorter;
@@ -340,30 +345,129 @@ void ba_fonts_update(struct ba_fonts *f)
         add_blob(f, f->n_blobs);
 }
 
-static void load_dir(ASS_Library *lib)
+static void load_file(void *ctx, const char *name)
 {
-    DIR *dir = lib->fonts_dir && *lib->fonts_dir ? opendir(lib->fonts_dir) : NULL;
-    if (!dir)
+    ASS_Library *lib = ctx;
+    char path[4096];
+    if (name[0] == '.' ||
+        snprintf(path, sizeof(path), "%s/%s", lib->fonts_dir, name) >= (int) sizeof(path))
         return;
-    struct dirent *ent;
-    while ((ent = readdir(dir))) {
-        char path[4096];
-        if (ent->d_name[0] == '.' ||
-            snprintf(path, sizeof(path), "%s/%s", lib->fonts_dir, ent->d_name) >=
-                (int) sizeof(path))
-            continue;
-        FILE *file = fopen(path, "rb");
-        if (!file)
-            continue;
-        long size = fseek(file, 0, SEEK_END) ? -1 : ftell(file);
-        rewind(file);
-        char *data = size > 0 && size < INT_MAX ? malloc(size) : NULL;
-        if (data && fread(data, 1, size, file) == (size_t) size)
-            ass_add_font(lib, ent->d_name, data, size);
-        free(data);
-        fclose(file);
+    FILE *file = ba_fopen(path);
+    if (!file)
+        return;
+    long size = fseek(file, 0, SEEK_END) ? -1 : ftell(file);
+    rewind(file);
+    char *data = size > 0 && size < INT_MAX ? malloc(size) : NULL;
+    if (data && fread(data, 1, size, file) == (size_t) size)
+        ass_add_font(lib, name, data, size);
+    free(data);
+    fclose(file);
+}
+
+#ifdef _WIN32
+static unsigned long read_font(FT_Stream s, unsigned long at, unsigned char *buf,
+                               unsigned long n)
+{
+    FILE *file = s->descriptor.pointer;
+    if (fseek(file, at, SEEK_SET))
+        return n ? 0 : 1;
+    return n ? fread(buf, 1, n, file) : 0;
+}
+
+static void close_font(FT_Stream s)
+{
+    fclose(s->descriptor.pointer);
+    free(s);
+}
+
+static FT_Error open_face(FT_Library ft, const char *path, int index, FT_Face *face)
+{
+    FT_Stream s = calloc(1, sizeof(*s));
+    FILE *file = s ? ba_fopen(path) : NULL;
+    if (!file) {
+        free(s);
+        return FT_Err_Cannot_Open_Resource;
     }
-    closedir(dir);
+    fseek(file, 0, SEEK_END);
+    s->size = ftell(file);
+    s->descriptor.pointer = file;
+    s->read = read_font;
+    s->close = close_font;
+    FT_Open_Args args = {.flags = FT_OPEN_STREAM, .stream = s};
+    return FT_Open_Face(ft, &args, index, face);
+}
+#else
+static FT_Error open_face(FT_Library ft, const char *path, int index, FT_Face *face)
+{
+    return FT_New_Face(ft, path, index, face);
+}
+#endif
+
+static bool open_named(FT_Library ft, const char *path, const char *psname, FT_Face *face)
+{
+    int n = 1;
+    for (int i = 0; i < n; i++) {
+        if (open_face(ft, path, i, face))
+            return false;
+        n = (*face)->num_faces;
+        const char *ps = FT_Get_Postscript_Name(*face);
+        if (n == 1 || (ps && !strcmp(ps, psname)))
+            return true;
+        FT_Done_Face(*face);
+    }
+    return false;
+}
+
+struct wanted {
+    struct ba_fonts *fonts;
+    const char *name;
+};
+
+static void add_file(void *ctx, const char *path, int index, const char *psname)
+{
+    struct wanted *want = ctx;
+    struct ba_fonts *f = want->fonts;
+    struct entry *e = NULL;
+    for (int i = 0; i < f->n_entries && !e; i++) {
+        struct entry *old = &f->entries[i];
+        if (old->path && !strcmp(old->path, path) &&
+            (psname ? old->psname && !strcmp(old->psname, psname) : old->index == index))
+            e = old;
+    }
+    if (!e) {
+        FT_Face face;
+        if (psname ? !open_named(f->ft, path, psname, &face) :
+                     open_face(f->ft, path, index, &face))
+            return;
+        pick_charmap(face);
+        e = new_entry(f);
+        if (!e) {
+            FT_Done_Face(face);
+            return;
+        }
+        e->probe = face;
+        e->path = strdup(path);
+        e->index = face->face_index;
+        if (!e->path || !describe_face(e, face)) {
+            free_entry(e);
+            f->n_entries--;
+            return;
+        }
+    }
+    e->search = f->search;
+    if (want->name && !names_have(&e->families, want->name) &&
+        !names_have(&e->fullnames, want->name) &&
+        (!e->psname || ba_casecmp(e->psname, want->name)))
+        names_add(&e->families, want->name);
+}
+
+static void search_system(struct ba_fonts *f, const char *name)
+{
+    if (!f->sys || names_have(&f->searched, name))
+        return;
+    names_add(&f->searched, name);
+    f->search++;
+    ba_sysfont_find(f->sys, name, add_file, &(struct wanted) {f, name});
 }
 
 #ifdef BA_FONTCONFIG
@@ -567,6 +671,24 @@ static struct entry *match_name(struct ba_fonts *f, const char *name,
     return best;
 }
 
+static struct entry *system_fallback(struct ba_fonts *f, const char *family,
+                                     unsigned bold, unsigned italic, uint32_t cp)
+{
+    if (!f->sys)
+        return NULL;
+    f->search++;
+    ba_sysfont_fallback(f->sys, family, cp ? cp : 'a', bold, italic, add_file,
+                        &(struct wanted) {f, NULL});
+    struct entry *best = NULL;
+    for (int i = 0; i < f->n_entries; i++) {
+        struct entry *e = &f->entries[i];
+        if (e->search == f->search && entry_covers(e, cp) &&
+            (!best || style_distance(e, bold, italic) < style_distance(best, bold, italic)))
+            best = e;
+    }
+    return best;
+}
+
 static struct entry *match_family(struct ba_fonts *f, const char *family,
                                   unsigned bold, unsigned italic, uint32_t cp)
 {
@@ -575,11 +697,15 @@ static struct entry *match_family(struct ba_fonts *f, const char *family,
     if (f->fc)
         fc_substitutes(f, family, &subs);
 #endif
-    if (!subs.n)
-        names_add(&subs, family);
+    if (!subs.n) {
+        const char *alias = f->sys ? ba_sysfont_alias(family) : NULL;
+        names_add(&subs, alias ? alias : family);
+    }
     struct entry *e = NULL;
-    for (int i = 0; i < subs.n && !e; i++)
+    for (int i = 0; i < subs.n && !e; i++) {
+        search_system(f, subs.v[i]);
         e = match_name(f, subs.v[i], bold, italic, cp);
+    }
     names_free(&subs);
     return e;
 }
@@ -598,6 +724,9 @@ static struct entry *select_entry(struct ba_fonts *f, const struct ba_font *font
             e = match_family(f, family, font->bold, font->italic, cp);
     }
 #endif
+    if (!e)
+        e = system_fallback(f, *font->family ? font->family : "sans-serif",
+                            font->bold, font->italic, cp);
     return e;
 }
 
@@ -653,7 +782,7 @@ static int add_face(struct ba_fonts *f, struct ba_font *font, uint32_t cp)
     FT_Face ft;
     int err = e && e->blob ?
         FT_New_Memory_Face(f->ft, (uint8_t *) e->blob->data, e->blob->size, e->index, &ft) :
-        FT_New_Face(f->ft, e ? e->path : f->default_path, e ? e->index : 0, &ft);
+        open_face(f->ft, e ? e->path : f->default_path, e ? e->index : 0, &ft);
     struct ba_face *face = err ? NULL : calloc(1, sizeof(*face));
     if (!face) {
         if (!err)
@@ -698,7 +827,7 @@ struct ba_font *ba_font_get(struct ba_fonts *f, const char *family, size_t len,
     struct ba_font *font = calloc(1, sizeof(*font));
     if (!font)
         return NULL;
-    font->family = strndup(family, len);
+    font->family = ba_strndup(family, len);
     font->bold = bold;
     font->italic = italic;
     font->vertical = vertical;
@@ -1011,18 +1140,20 @@ struct ba_fonts *ba_fonts_create(ASS_Library *lib, FT_Library ft, const char *fa
 
     pthread_mutex_lock(&lib->fonts_lock);
     if (!lib->fonts_dir_loaded) {
-        load_dir(lib);
+        if (lib->fonts_dir && *lib->fonts_dir)
+            ba_list_dir(lib->fonts_dir, load_file, lib);
         lib->fonts_dir_loaded = true;
     }
     ba_fonts_update(f);
     pthread_mutex_unlock(&lib->fonts_lock);
+    f->sys = ba_sysfont_open(provider);
 #ifdef BA_FONTCONFIG
-    if (provider == ASS_FONTPROVIDER_AUTODETECT || provider == ASS_FONTPROVIDER_FONTCONFIG)
+    if ((provider == ASS_FONTPROVIDER_AUTODETECT && !f->sys) ||
+        provider == ASS_FONTPROVIDER_FONTCONFIG)
         fc_scan(f, config);
     f->has_sorter = f->fc && !pthread_create(&f->sorter, NULL, sort_fallbacks, f);
 #else
     (void) config;
-    (void) provider;
 #endif
     return f;
 }
@@ -1058,6 +1189,8 @@ void ba_fonts_free(struct ba_fonts *f)
     for (int i = 0; i < f->n_entries; i++)
         free_entry(&f->entries[i]);
     free(f->entries);
+    names_free(&f->searched);
+    ba_sysfont_close(f->sys);
     free(f->default_family);
     free(f->default_path);
     hb_font_funcs_destroy(f->funcs);
