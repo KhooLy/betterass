@@ -300,6 +300,7 @@ ASS_Track *ass_new_track(ASS_Library *lib)
     if (!style->Name || !style->FontName)
         goto fail;
     new_generation(track);
+    pthread_mutex_init(&track->parser_priv->index_lock, NULL);
     track->parser_priv->check_readorder = true;
     track->parser_priv->prune_delay = -1;
     track->parser_priv->prune_next = LLONG_MAX;
@@ -328,6 +329,7 @@ void ass_free_track(ASS_Track *track)
         return;
     ba_sheets_stop(track);
     ba_index_free(&track->parser_priv->index);
+    pthread_mutex_destroy(&track->parser_priv->index_lock);
     for (int i = 0; i < track->n_styles; i++)
         ass_free_style(track, i);
     for (int i = 0; i < track->n_events; i++)

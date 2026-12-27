@@ -59,6 +59,7 @@ struct parser_priv {
     int n_fields;
 
     uint64_t generation;
+    pthread_mutex_t index_lock;
     struct ba_index index;
     struct ba_unpacker *unpacker;
 };

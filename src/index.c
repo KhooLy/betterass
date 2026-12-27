@@ -136,20 +136,28 @@ static void insert(struct ba_index *x, const ASS_Event *events, int i)
     x->rank[i] = at;
 }
 
-const struct ba_index *ba_index_of(ASS_Track *t)
+static bool update(struct ba_index *x, const ASS_Track *t)
 {
-    struct ba_index *x = &t->parser_priv->index;
-    if (!t->n_events)
-        return NULL;
     if (!x->order || x->generation != t->parser_priv->generation || x->n > t->n_events ||
         t->n_events > x->leaves || t->n_events - x->n > 64)
-        return rebuild(x, t) ? x : NULL;
+        return rebuild(x, t);
     if ((!x->checked || x->n < t->n_events) && !still_true(x, t->events))
-        return rebuild(x, t) ? x : NULL;
+        return rebuild(x, t);
     x->checked = true;
     while (x->n < t->n_events)
         insert(x, t->events, x->n);
-    return x;
+    return true;
+}
+
+const struct ba_index *ba_index_of(ASS_Track *t)
+{
+    struct parser_priv *pp = t->parser_priv;
+    if (!t->n_events)
+        return NULL;
+    pthread_mutex_lock(&pp->index_lock);
+    bool ok = update(&pp->index, t);
+    pthread_mutex_unlock(&pp->index_lock);
+    return ok ? &pp->index : NULL;
 }
 
 int ba_index_started(const struct ba_index *x, const ASS_Track *t, long long now)
