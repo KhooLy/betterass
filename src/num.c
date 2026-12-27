@@ -79,7 +79,24 @@ double ba_strtod(const char *s, const char **end)
 
 int32_t ba_strtoi32(const char *s, int base)
 {
-    long long v = strtoll(s, NULL, base);
+    while (*s == ' ' || (*s >= '\t' && *s <= '\r'))
+        s++;
+    bool neg = *s == '-';
+    if (*s == '-' || *s == '+')
+        s++;
+    if (base == 16 && s[0] == '0' && (s[1] | 32) == 'x')
+        s += 2;
+    int64_t v = 0;
+    for (;; s++) {
+        int digit = *s >= '0' && *s <= '9' ? *s - '0' :
+                    (*s | 32) >= 'a' && (*s | 32) <= 'f' ? (*s | 32) - 'a' + 10 : 16;
+        if (digit >= base)
+            break;
+        if (v <= INT32_MAX)
+            v = v * base + digit;
+    }
+    if (neg)
+        v = -v;
     return v < INT32_MIN ? INT32_MIN : v > INT32_MAX ? INT32_MAX : v;
 }
 

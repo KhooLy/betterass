@@ -69,4 +69,3 @@ struct ba_program {
 };
 
 struct ba_program *ba_compile(const char *text);
-void ba_program_free(struct ba_program *prog);

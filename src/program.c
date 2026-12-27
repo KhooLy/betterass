@@ -10,114 +10,56 @@ struct arg {
     const char *start, *end;
 };
 
-struct compiler {
-    struct ba_program *prog;
-    uint32_t cap_ops, cap_anims, cap_spans, cap_cps;
-    bool oom;
-};
-
 enum argkind {
     ARG_NUM, ARG_SIZE, ARG_INT, ARG_COLOR, ARG_ALPHA, ARG_STR,
     ARG_POINT, ARG_MOVE, ARG_FADE, ARG_CLIP, ARG_ANIM,
 };
 
-static const struct tag {
+struct tag {
     char name[6];
     uint8_t code, kind, sel;
-} tags[] = {
-    {"xbord", OP_XBORD, ARG_NUM},
-    {"ybord", OP_YBORD, ARG_NUM},
-    {"xshad", OP_XSHAD, ARG_NUM},
-    {"yshad", OP_YSHAD, ARG_NUM},
-    {"fax", OP_FAX, ARG_NUM},
-    {"fay", OP_FAY, ARG_NUM},
-    {"iclip", OP_CLIP, ARG_CLIP, 1},
-    {"blur", OP_BLUR, ARG_NUM},
-    {"fscx", OP_FSCX, ARG_NUM},
-    {"fscy", OP_FSCY, ARG_NUM},
-    {"fsc", OP_FSC, ARG_NUM},
-    {"fsp", OP_FSP, ARG_NUM},
-    {"fs", OP_FS, ARG_SIZE},
-    {"bord", OP_BORD, ARG_NUM},
-    {"move", OP_MOVE, ARG_MOVE},
-    {"frx", OP_FRX, ARG_NUM},
-    {"fry", OP_FRY, ARG_NUM},
-    {"frz", OP_FRZ, ARG_NUM},
-    {"fr", OP_FRZ, ARG_NUM},
-    {"fn", OP_FN, ARG_STR},
-    {"alpha", OP_ALPHA_ALL, ARG_ALPHA},
-    {"an", OP_ALIGN, ARG_INT, 1},
-    {"a", OP_ALIGN, ARG_INT, 0},
-    {"pos", OP_POS, ARG_POINT},
-    {"fade", OP_FADE, ARG_FADE},
-    {"fad", OP_FADE, ARG_FADE},
-    {"org", OP_ORG, ARG_POINT},
-    {"t", OP_ANIM, ARG_ANIM},
-    {"clip", OP_CLIP, ARG_CLIP, 0},
-    {"c", OP_COLOR, ARG_COLOR, 0},
-    {"1c", OP_COLOR, ARG_COLOR, 0},
-    {"2c", OP_COLOR, ARG_COLOR, 1},
-    {"3c", OP_COLOR, ARG_COLOR, 2},
-    {"4c", OP_COLOR, ARG_COLOR, 3},
-    {"1a", OP_ALPHA, ARG_ALPHA, 0},
-    {"2a", OP_ALPHA, ARG_ALPHA, 1},
-    {"3a", OP_ALPHA, ARG_ALPHA, 2},
-    {"4a", OP_ALPHA, ARG_ALPHA, 3},
-    {"r", OP_RESET, ARG_STR},
-    {"be", OP_BE, ARG_NUM},
-    {"b", OP_B, ARG_INT},
-    {"i", OP_I, ARG_INT},
-    {"kt", OP_KT, ARG_NUM},
-    {"kf", OP_KF, ARG_NUM},
-    {"K", OP_KF, ARG_NUM},
-    {"ko", OP_KO, ARG_NUM},
-    {"k", OP_K, ARG_NUM},
-    {"shad", OP_SHAD, ARG_NUM},
-    {"s", OP_S, ARG_INT},
-    {"u", OP_U, ARG_INT},
-    {"pbo", OP_PBO, ARG_NUM},
-    {"p", OP_P, ARG_INT},
-    {"q", OP_Q, ARG_INT},
-    {"fe", OP_FE, ARG_INT},
 };
 
-static bool grow(struct compiler *c, void *arr, uint32_t *cap, uint32_t need,
-                 size_t size)
-{
-    if (need <= *cap)
-        return true;
-    uint32_t want = *cap ? *cap * 2 : 16;
-    if (want < need)
-        want = need;
-    void **slot = arr;
-    void *grown = realloc(*slot, want * size);
-    if (!grown) {
-        c->oom = true;
-        return false;
-    }
-    *slot = grown;
-    *cap = want;
-    return true;
-}
+#define TAGS(...) (const struct tag[]) {__VA_ARGS__, {""}}
 
-static struct ba_op *emit(struct compiler *c, int code, int32_t anim)
+static const struct tag *const tags[128] = {
+    ['x'] = TAGS({"xbord", OP_XBORD, ARG_NUM}, {"xshad", OP_XSHAD, ARG_NUM}),
+    ['y'] = TAGS({"ybord", OP_YBORD, ARG_NUM}, {"yshad", OP_YSHAD, ARG_NUM}),
+    ['f'] = TAGS({"fax", OP_FAX, ARG_NUM}, {"fay", OP_FAY, ARG_NUM},
+        {"fscx", OP_FSCX, ARG_NUM}, {"fscy", OP_FSCY, ARG_NUM},
+        {"fsc", OP_FSC, ARG_NUM}, {"fsp", OP_FSP, ARG_NUM}, {"fs", OP_FS, ARG_SIZE},
+        {"frx", OP_FRX, ARG_NUM}, {"fry", OP_FRY, ARG_NUM}, {"frz", OP_FRZ, ARG_NUM},
+        {"fr", OP_FRZ, ARG_NUM}, {"fn", OP_FN, ARG_STR}, {"fade", OP_FADE, ARG_FADE},
+        {"fad", OP_FADE, ARG_FADE}, {"fe", OP_FE, ARG_INT}),
+    ['i'] = TAGS({"iclip", OP_CLIP, ARG_CLIP, 1}, {"i", OP_I, ARG_INT}),
+    ['b'] = TAGS({"blur", OP_BLUR, ARG_NUM}, {"bord", OP_BORD, ARG_NUM},
+        {"be", OP_BE, ARG_NUM}, {"b", OP_B, ARG_INT}),
+    ['m'] = TAGS({"move", OP_MOVE, ARG_MOVE}),
+    ['a'] = TAGS({"alpha", OP_ALPHA_ALL, ARG_ALPHA}, {"an", OP_ALIGN, ARG_INT, 1},
+        {"a", OP_ALIGN, ARG_INT, 0}),
+    ['p'] = TAGS({"pos", OP_POS, ARG_POINT}, {"pbo", OP_PBO, ARG_NUM},
+        {"p", OP_P, ARG_INT}),
+    ['o'] = TAGS({"org", OP_ORG, ARG_POINT}),
+    ['t'] = TAGS({"t", OP_ANIM, ARG_ANIM}),
+    ['c'] = TAGS({"clip", OP_CLIP, ARG_CLIP, 0}, {"c", OP_COLOR, ARG_COLOR, 0}),
+    ['1'] = TAGS({"1c", OP_COLOR, ARG_COLOR, 0}, {"1a", OP_ALPHA, ARG_ALPHA, 0}),
+    ['2'] = TAGS({"2c", OP_COLOR, ARG_COLOR, 1}, {"2a", OP_ALPHA, ARG_ALPHA, 1}),
+    ['3'] = TAGS({"3c", OP_COLOR, ARG_COLOR, 2}, {"3a", OP_ALPHA, ARG_ALPHA, 2}),
+    ['4'] = TAGS({"4c", OP_COLOR, ARG_COLOR, 3}, {"4a", OP_ALPHA, ARG_ALPHA, 3}),
+    ['r'] = TAGS({"r", OP_RESET, ARG_STR}),
+    ['k'] = TAGS({"kt", OP_KT, ARG_NUM}, {"kf", OP_KF, ARG_NUM}, {"ko", OP_KO, ARG_NUM},
+        {"k", OP_K, ARG_NUM}),
+    ['K'] = TAGS({"K", OP_KF, ARG_NUM}),
+    ['s'] = TAGS({"shad", OP_SHAD, ARG_NUM}, {"s", OP_S, ARG_INT}),
+    ['u'] = TAGS({"u", OP_U, ARG_INT}),
+    ['q'] = TAGS({"q", OP_Q, ARG_INT}),
+};
+
+static struct ba_op *emit(struct ba_program *prog, int code, int32_t anim)
 {
-    struct ba_program *prog = c->prog;
-    if (!grow(c, &prog->ops, &c->cap_ops, prog->n_ops + 1, sizeof(*prog->ops)))
-        return NULL;
     struct ba_op *op = &prog->ops[prog->n_ops++];
     *op = (struct ba_op) {.code = code, .anim = anim};
     return op;
-}
-
-static int32_t add_anim(struct compiler *c, struct ba_anim anim)
-{
-    struct ba_program *prog = c->prog;
-    if (!grow(c, &prog->anims, &c->cap_anims, prog->n_anims + 1,
-              sizeof(*prog->anims)))
-        return -1;
-    prog->anims[prog->n_anims] = anim;
-    return prog->n_anims++;
 }
 
 static void push_arg(struct arg *args, int *n, const char *start, const char *end)
@@ -153,20 +95,21 @@ static uint32_t bswap(uint32_t v)
     return v >> 24 | (v >> 8 & 0xff00) | (v & 0xff00) << 8 | v << 24;
 }
 
-static struct ba_str slice(struct compiler *c, const char *start, const char *end)
+static struct ba_str slice(const struct ba_program *prog, const char *start, const char *end)
 {
-    return (struct ba_str) {start - c->prog->text, end - start};
+    return (struct ba_str) {start - prog->text, end - start};
 }
 
 static const struct tag *match_tag(const char **p)
 {
-    for (size_t i = 0; i < sizeof(tags) / sizeof(tags[0]); i++) {
-        const char *s = *p, *t = tags[i].name;
+    const struct tag *tag = (uint8_t) **p < 128 ? tags[(uint8_t) **p] : NULL;
+    for (; tag && *tag->name; tag++) {
+        const char *s = *p, *t = tag->name;
         while (*t && *s == *t)
             s++, t++;
         if (!*t) {
             *p = s;
-            return &tags[i];
+            return tag;
         }
     }
     return NULL;
@@ -196,7 +139,7 @@ static const char *split_args(const char *q, const char *end, struct arg *args,
     }
 }
 
-static void compile_simple(struct compiler *c, const struct tag *tag,
+static void compile_simple(struct ba_program *prog, const struct tag *tag,
                            const struct arg *args, int n, int32_t anim)
 {
     bool ok = true;
@@ -209,9 +152,7 @@ static void compile_simple(struct compiler *c, const struct tag *tag,
     if (!ok)
         return;
 
-    struct ba_op *op = emit(c, tag->code, anim);
-    if (!op)
-        return;
+    struct ba_op *op = emit(prog, tag->code, anim);
     op->sel = tag->sel;
     op->has_arg = n > 0;
 
@@ -239,7 +180,7 @@ static void compile_simple(struct compiler *c, const struct tag *tag,
             s = ba_skip_ws(s);
         }
         if (op->has_arg)
-            op->str = slice(c, s, args->end);
+            op->str = slice(prog, s, args->end);
         break;
     }
     case ARG_POINT:
@@ -256,7 +197,7 @@ static void compile_simple(struct compiler *c, const struct tag *tag,
             op->t1 = t1 < t2 ? t1 : t2;
             op->t2 = t1 < t2 ? t2 : t1;
         }
-        c->prog->time_varying = true;
+        prog->time_varying = true;
         break;
     case ARG_FADE:
         op->fade.simple = n == 2;
@@ -272,7 +213,7 @@ static void compile_simple(struct compiler *c, const struct tag *tag,
                 op->fade.t[i] = arg_int(args[3 + i]);
             op->fade.simple = op->fade.t[0] == -1 && op->fade.t[3] == -1;
         }
-        c->prog->time_varying = true;
+        prog->time_varying = true;
         break;
     case ARG_CLIP:
         if (n == 4) {
@@ -284,12 +225,12 @@ static void compile_simple(struct compiler *c, const struct tag *tag,
         op->vclip.scale = n == 2 ? arg_int(args[0]) : 1;
         if (op->vclip.scale < 1)
             op->vclip.scale = 1;
-        op->vclip.text = slice(c, args[n - 1].start, args[n - 1].end);
+        op->vclip.text = slice(prog, args[n - 1].start, args[n - 1].end);
         break;
     }
 }
 
-static int32_t compile_anim(struct compiler *c, const struct arg *args, int n)
+static int32_t compile_anim(struct ba_program *prog, const struct arg *args, int n)
 {
     struct ba_anim anim = {.accel = 1};
     if (n == 4) {
@@ -302,15 +243,16 @@ static int32_t compile_anim(struct compiler *c, const struct arg *args, int n)
     } else if (n == 2) {
         anim.accel = arg_num(args[0]);
     }
-    c->prog->time_varying = true;
-    emit(c, OP_ANIM, -1);
-    return add_anim(c, anim);
+    prog->time_varying = true;
+    emit(prog, OP_ANIM, -1);
+    prog->anims[prog->n_anims] = anim;
+    return prog->n_anims++;
 }
 
-static void compile_tags(struct compiler *c, const char *p, const char *end,
+static void compile_tags(struct ba_program *prog, const char *p, const char *end,
                          int32_t anim, bool nested)
 {
-    for (const char *q; p < end && !c->oom; p = q) {
+    for (const char *q; p < end; p = q) {
         p = memchr(p, '\\', end - p);
         if (!p)
             return;
@@ -339,17 +281,17 @@ static void compile_tags(struct compiler *c, const char *p, const char *end,
         if (tag->kind < ARG_POINT)
             push_arg(args, &n, p, name_end);
         if (tag->kind != ARG_ANIM) {
-            compile_simple(c, tag, args, n, anim);
+            compile_simple(prog, tag, args, n, anim);
             continue;
         }
 
-        int32_t inner = compile_anim(c, args, n);
+        int32_t inner = compile_anim(prog, args, n);
         if (nested)
             anim = inner;
         if (n < 1 || n > 4 || !has_tags)
             continue;
         if (args[n - 1].end < end) {
-            compile_tags(c, args[n - 1].start, args[n - 1].end, inner, true);
+            compile_tags(prog, args[n - 1].start, args[n - 1].end, inner, true);
         } else {
             anim = inner;
             nested = true;
@@ -412,7 +354,7 @@ static bool starts_hard_tag(const char *p)
 {
     static const char *const names[] = {"pos", "move", "clip", "iclip", "org", "p"};
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
-        if (!strncmp(p, names[i], strlen(names[i])))
+        if (*p == *names[i] && !strncmp(p, names[i], strlen(names[i])))
             return true;
     }
     return false;
@@ -442,19 +384,18 @@ static int drawing_mode(const struct ba_program *prog, uint32_t from, int mode)
     return mode;
 }
 
-static bool compile_text(struct compiler *c)
+static void compile_text(struct ba_program *prog)
 {
-    struct ba_program *prog = c->prog;
     const char *p = prog->text;
     const char *last_brace = strrchr(p, '}');
     int drawing = 0;
 
-    while (*p && !c->oom) {
+    while (*p) {
         struct ba_span span = {.op = prog->n_ops, .cp = prog->n_cps};
         while (*p == '{' && last_brace && p < last_brace) {
             uint32_t from = prog->n_ops;
             const char *close = strchr(p, '}');
-            compile_tags(c, p, close, -1, false);
+            compile_tags(prog, p, close, -1, false);
             drawing = drawing_mode(prog, from, drawing);
             p = close + 1;
         }
@@ -465,7 +406,7 @@ static bool compile_text(struct compiler *c)
             const char *q = p + 1;
             while (*q && *q != '{')
                 q++;
-            span.drawing = slice(c, p, q);
+            span.drawing = slice(prog, p, q);
             p = q;
         } else {
             while (*p && !(*p == '{' && last_brace && p < last_brace)) {
@@ -474,57 +415,44 @@ static bool compile_text(struct compiler *c)
                     ended = true;
                     break;
                 }
-                if (!grow(c, &prog->cps, &c->cap_cps, prog->n_cps + 1,
-                          sizeof(*prog->cps)))
-                    return false;
                 prog->cps[prog->n_cps++] = cp;
             }
             span.n_cps = prog->n_cps - span.cp;
         }
 
-        if (!grow(c, &prog->spans, &c->cap_spans, prog->n_spans + 1,
-                  sizeof(*prog->spans)))
-            return false;
         prog->spans[prog->n_spans++] = span;
         if (ended)
             break;
     }
-    return !c->oom;
 }
 
-static void fit(void *arr, uint32_t n, size_t size)
+static void lay(struct ba_program *prog, size_t tags, size_t anims, size_t spans)
 {
-    void **slot = arr, *less = n ? realloc(*slot, n * size) : NULL;
-    if (less)
-        *slot = less;
+    prog->ops = (struct ba_op *) (prog + 1);
+    prog->anims = (struct ba_anim *) (prog->ops + tags);
+    prog->spans = (struct ba_span *) (prog->anims + anims);
+    prog->cps = (uint32_t *) (prog->spans + spans);
 }
 
 struct ba_program *ba_compile(const char *text)
 {
-    struct ba_program *prog = calloc(1, sizeof(*prog));
-    if (!prog)
-        return NULL;
-    struct compiler c = {.prog = prog};
-    prog->text = text;
-    if (!compile_text(&c)) {
-        ba_program_free(prog);
-        return NULL;
+    size_t tags = 0, anims = 0, spans = 1, len = 0;
+    for (; text[len]; len++) {
+        tags += text[len] == '\\';
+        anims += text[len] == '\\' && *ba_skip_ws(text + len + 1) == 't';
+        spans += text[len] == '{' || text[len] == '}';
     }
-    prog->hard_overrides = has_hard_overrides(prog->text);
-    fit(&prog->ops, prog->n_ops, sizeof(*prog->ops));
-    fit(&prog->anims, prog->n_anims, sizeof(*prog->anims));
-    fit(&prog->spans, prog->n_spans, sizeof(*prog->spans));
-    fit(&prog->cps, prog->n_cps, sizeof(*prog->cps));
-    return prog;
-}
-
-void ba_program_free(struct ba_program *prog)
-{
+    struct ba_program *prog = malloc(sizeof(*prog) + tags * sizeof(*prog->ops) +
+                                     anims * sizeof(*prog->anims) +
+                                     spans * sizeof(*prog->spans) + len * sizeof(*prog->cps));
     if (!prog)
-        return;
-    free(prog->ops);
-    free(prog->anims);
-    free(prog->spans);
-    free(prog->cps);
-    free(prog);
+        return NULL;
+    *prog = (struct ba_program) {.text = text, .hard_overrides = has_hard_overrides(text)};
+    lay(prog, tags, anims, spans);
+    compile_text(prog);
+    struct ba_program *fit = realloc(prog, (char *) (prog->cps + prog->n_cps) - (char *) prog);
+    if (!fit)
+        return prog;
+    lay(fit, tags, anims, spans);
+    return fit;
 }

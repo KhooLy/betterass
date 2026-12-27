@@ -23,14 +23,9 @@ static void drop_lod(void *v)
     ba_path_free(&((struct ba_lod *) v)->path);
 }
 
-static void drop_shaped(void *v)
+static void drop_block(void *v)
 {
     free(*(void **) v);
-}
-
-static void drop_program(void *v)
-{
-    ba_program_free(*(struct ba_program **) v);
 }
 
 static void drop_mask(void *v)
@@ -88,10 +83,10 @@ void ba_mask_maps(ASS_Renderer *r)
     ba_map_init(&r->shapes, sizeof(struct ba_shape), drop_shape, NULL);
     ba_map_init(&r->strokes, sizeof(struct ba_stroke), drop_stroke, NULL);
     ba_map_init(&r->lods, sizeof(struct ba_lod), drop_lod, NULL);
-    ba_map_init(&r->shaped, 16, drop_shaped, NULL);
+    ba_map_init(&r->shaped, 16, drop_block, NULL);
     ba_map_init(&r->fonts_by_name, 16, NULL, NULL);
     ba_map_init(&r->glyph_ids, 16, NULL, NULL);
-    ba_map_init(&r->programs, 16, drop_program, NULL);
+    ba_map_init(&r->programs, 16, drop_block, NULL);
     ba_map_init(&r->masks, sizeof(struct ba_mask), drop_mask, mask_size);
     ba_map_init(&r->clips, sizeof(struct ba_clip_mask), drop_clip, clip_size);
     ba_map_init(&r->clipped, sizeof(struct ba_clipped), drop_clipped, clipped_size);
@@ -103,14 +98,14 @@ static void drop_covered_side(struct ba_scratch *s, struct ba_outline o[2])
     struct ba_rect a = ba_outline_cbox(&o[0]), b = ba_outline_cbox(&o[1]);
     double w = fmax((double) a.x1 - a.x0, (double) b.x1 - b.x0);
     double h = fmax((double) a.y1 - a.y0, (double) b.y1 - b.y0);
-    double scale = fmin(1.0 / 64, PROOF / fmax(w, h));
+    double scale = fmin(1.0 / 128, PROOF / fmax(w, h));
     double m[3][3] = {{scale, 0, 0}, {0, scale, 0}, {0, 0, 1}};
     struct ba_bitmap side[2] = {0};
     bool ok = o[0].n_pts && o[1].n_pts;
     for (int k = 0; ok && k < 2; k++) {
         struct ba_path path = {0};
         s->path.n = s->path.n_ends = 0;
-        ok = ba_path_simplify(&path, &o[k], scale) && ba_path_add(&s->path, &path, m) &&
+        ok = ba_path_simplify(&path, &o[k], scale / 4) && ba_path_add(&s->path, &path, m) &&
              ba_raster(s, &side[k], all);
         ba_path_free(&path);
     }
