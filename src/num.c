@@ -1,0 +1,91 @@
+#include <limits.h>
+#include <math.h>
+#include <stdlib.h>
+
+#include "num.h"
+
+static const double pow10_tab[] = {
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
+    1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+};
+
+static double scale10(double v, int exp)
+{
+    int mag = abs(exp);
+    if (mag > 511)
+        mag = 511;
+    while (mag > 0) {
+        int step = mag > 22 ? 22 : mag;
+        v = exp < 0 ? v / pow10_tab[step] : v * pow10_tab[step];
+        mag -= step;
+    }
+    return v;
+}
+
+double hy_strtod(const char *s, const char **end)
+{
+    const char *p = s;
+    while (*p == ' ' || (*p >= '\t' && *p <= '\r'))
+        p++;
+
+    bool neg = *p == '-';
+    if (*p == '-' || *p == '+')
+        p++;
+
+    uint64_t mant = 0;
+    int kept = 0, exp = 0;
+    bool any = false, frac = false;
+    for (;; p++) {
+        if (*p == '.' && !frac) {
+            frac = true;
+            continue;
+        }
+        if (*p < '0' || *p > '9')
+            break;
+        any = true;
+        if (kept < 18) {
+            mant = mant * 10 + (*p - '0');
+            kept += mant != 0;
+            exp -= frac;
+        } else {
+            exp += !frac;
+        }
+    }
+    if (!any) {
+        if (end)
+            *end = s;
+        return 0;
+    }
+
+    if (*p == 'e' || *p == 'E') {
+        const char *q = p + 1;
+        bool eneg = *q == '-';
+        if (*q == '-' || *q == '+')
+            q++;
+        if (*q >= '0' && *q <= '9') {
+            int e = 0;
+            for (; *q >= '0' && *q <= '9'; q++)
+                e = e < 10000 ? e * 10 + (*q - '0') : e;
+            exp += eneg ? -e : e;
+            p = q;
+        }
+    }
+
+    if (end)
+        *end = p;
+    double v = mant ? scale10(mant, exp) : 0;
+    return neg ? -v : v;
+}
+
+int32_t hy_strtoi32(const char *s, int base)
+{
+    long long v = strtoll(s, NULL, base);
+    return v < INT32_MIN ? INT32_MIN : v > INT32_MAX ? INT32_MAX : v;
+}
+
+int32_t hy_dtoi32(double v)
+{
+    if (isnan(v) || v <= INT32_MIN || v >= INT32_MAX + 1LL)
+        return INT32_MIN;
+    return v;
+}
