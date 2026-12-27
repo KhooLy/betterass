@@ -83,6 +83,11 @@ void ba_map_touch(void *value, uint32_t now)
     ((struct ba_node *) value - 1)->used = now;
 }
 
+static size_t weight(const struct ba_map *map, struct ba_node *n)
+{
+    return map->size ? map->size(n + 1) : 1;
+}
+
 static size_t sweep(struct ba_map *map, uint32_t now, uint32_t age)
 {
     size_t total = 0;
@@ -91,7 +96,7 @@ static size_t sweep(struct ba_map *map, uint32_t now, uint32_t age)
         while (*link) {
             struct ba_node *n = *link;
             if (now - n->used <= age) {
-                total += map->size ? map->size(n + 1) : 1;
+                total += weight(map, n);
                 link = &n->next;
                 continue;
             }
@@ -103,6 +108,28 @@ static size_t sweep(struct ba_map *map, uint32_t now, uint32_t age)
         }
     }
     return total;
+}
+
+size_t ba_map_tidy(struct ba_map *map, uint32_t now, uint32_t age)
+{
+    size_t freed = 0;
+    for (uint32_t i = 0; i < map->cap / 16; i++) {
+        struct ba_node **link = &map->slots[map->cursor++ & (map->cap - 1)];
+        while (*link) {
+            struct ba_node *n = *link;
+            if (now - n->used <= age) {
+                link = &n->next;
+                continue;
+            }
+            freed += weight(map, n);
+            *link = n->next;
+            if (map->drop)
+                map->drop(n + 1);
+            free(n);
+            map->n--;
+        }
+    }
+    return freed;
 }
 
 size_t ba_map_trim(struct ba_map *map, size_t limit, uint32_t now)

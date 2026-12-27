@@ -512,6 +512,20 @@ static int make_kernel(uint16_t *w, double var)
     return r;
 }
 
+#define BLOCK 64
+#define UNEVEN 0xffff
+
+SIMD static void find_flat(uint16_t *restrict out, const uint16_t *restrict s, int w)
+{
+    for (int x = 0; x < w; x += BLOCK, out++) {
+        int n = w - x < BLOCK ? w - x : BLOCK;
+        uint16_t odd = 0, v = s[x];
+        for (int i = 0; i < n; i++)
+            odd |= s[x + i] ^ v;
+        *out = odd ? UNEVEN : v;
+    }
+}
+
 struct blur {
     struct ba_scratch *s;
     struct ba_plane *p, *q;
@@ -576,27 +590,110 @@ static bool grow(struct blur *b, bool vertical)
     return true;
 }
 
+struct kernel {
+    uint16_t w[36];
+    int r;
+};
+
+static void convolve_span(const struct blur *b, const struct kernel *k, int y, int x, int n,
+                          bool vertical)
+{
+    uint16_t *d = plane_row(b->q, y) + x;
+    const uint16_t *s = plane_row(b->p, y) + x;
+    weigh_first(d, s, k->w[0], (k->r + 1) / 2, n);
+    for (int t = 1; t <= k->r; t += 4) {
+        const uint16_t *lo[4], *hi[4];
+        for (int i = 0; i < 4; i++) {
+            bool used = t + i <= k->r;
+            lo[i] = !used ? b->s->blank + 32 : vertical ? row_or_blank(b, y - t - i) + x :
+                    s - t - i;
+            hi[i] = !used ? b->s->blank + 32 : vertical ? row_or_blank(b, y + t + i) + x :
+                    s + t + i;
+        }
+        weigh4(d, lo, hi, k->w + t, n);
+    }
+}
+
+static void fill(uint16_t *d, uint16_t v, int n)
+{
+    for (int i = 0; i < n; i++)
+        d[i] = v;
+}
+
+static bool flat_room(struct ba_scratch *s, size_t flat, size_t runs)
+{
+    if (flat > s->n_flat) {
+        free(s->flat);
+        s->flat = malloc(flat * sizeof(*s->flat));
+        s->n_flat = s->flat ? flat : 0;
+    }
+    if (runs > s->n_runs) {
+        free(s->runs);
+        s->runs = malloc(runs * sizeof(*s->runs));
+        s->n_runs = s->runs ? runs : 0;
+    }
+    return s->flat && s->runs;
+}
+
+static void convolve_row(const struct blur *b, const struct kernel *k, int y, bool vertical,
+                         const uint16_t *flat, const bool *even)
+{
+    int w = b->p->w, from = 0;
+    for (int x = 0, i = 0; x < w; x += BLOCK, i++) {
+        if (!even[i])
+            continue;
+        if (x > from)
+            convolve_span(b, k, y, from, x - from, vertical);
+        from = x + BLOCK < w ? x + BLOCK : w;
+        fill(plane_row(b->q, y) + x, flat[i], from - x);
+    }
+    if (from < w)
+        convolve_span(b, k, y, from, w - from, vertical);
+}
+
 static bool convolve(struct blur *b, double var, bool vertical)
 {
-    uint16_t w[36] = {0};
-    int r = make_kernel(w, var), width = b->p->w, h = b->p->h;
-    if (!next_plane(b, width, h))
+    struct kernel k = {0};
+    k.r = make_kernel(k.w, var);
+    int w = b->p->w, h = b->p->h, blocks = (w + BLOCK - 1) / BLOCK;
+    if (!next_plane(b, w, h))
         return false;
-    for (int y = 0; y < h; y++) {
-        uint16_t *d = plane_row(b->q, y);
-        const uint16_t *s = plane_row(b->p, y);
-        weigh_first(d, s, w[0], (r + 1) / 2, width);
-        for (int k = 1; k <= r; k += 4) {
-            const uint16_t *lo[4], *hi[4];
-            for (int i = 0; i < 4; i++) {
-                bool used = k + i <= r;
-                lo[i] = !used ? b->s->blank + 32 : vertical ? row_or_blank(b, y - k - i) :
-                        s - k - i;
-                hi[i] = !used ? b->s->blank + 32 : vertical ? row_or_blank(b, y + k + i) :
-                        s + k + i;
-            }
-            weigh4(d, lo, hi, w + k, width);
+    if (blocks < 4) {
+        for (int y = 0; y < h; y++)
+            convolve_span(b, &k, y, 0, w, vertical);
+        swap_planes(b);
+        return true;
+    }
+    if (!flat_room(b->s, (size_t) blocks * (h + 1), 2 * blocks))
+        return false;
+    uint16_t *flat = b->s->flat;
+    int *runs = b->s->runs;
+    bool *even = (bool *) (runs + blocks);
+    memset(runs, 0, blocks * sizeof(*runs));
+    for (int y = 0; y < h; y++)
+        find_flat(flat + (size_t) y * blocks, plane_row(b->p, y), w);
+    for (int y = 0; !vertical && y < h; y++) {
+        const uint16_t *f = flat + (size_t) y * blocks;
+        for (int i = 0; i < blocks; i++) {
+            uint16_t before = i ? f[i - 1] : 0, after = i + 1 < blocks ? f[i + 1] : 0;
+            bool narrow_next = i + 2 == blocks && w % BLOCK && w % BLOCK < k.r;
+            even[i] = f[i] != UNEVEN && before == f[i] && after == f[i] &&
+                      (!narrow_next || !f[i]);
         }
+        convolve_row(b, &k, y, false, f, even);
+    }
+    for (int y = 0, seen = 0; vertical && y < h; y++) {
+        for (; seen < h && seen <= y + k.r; seen++) {
+            const uint16_t *f = flat + (size_t) seen * blocks;
+            for (int i = 0; i < blocks; i++) {
+                bool same = seen && f[i] != UNEVEN && f[i] == f[i - blocks];
+                runs[i] = f[i] == UNEVEN ? 0 : same ? runs[i] + 1 : 1;
+            }
+        }
+        bool inside = y >= k.r && y + k.r < h;
+        for (int i = 0; i < blocks; i++)
+            even[i] = inside && runs[i] > 2 * k.r;
+        convolve_row(b, &k, y, true, flat + (size_t) y * blocks, even);
     }
     swap_planes(b);
     return true;
@@ -693,4 +790,6 @@ void ba_scratch_free(struct ba_scratch *s)
     free(s->planes[0].px);
     free(s->planes[1].px);
     free(s->blank);
+    free(s->flat);
+    free(s->runs);
 }

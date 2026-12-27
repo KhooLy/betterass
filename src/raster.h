@@ -27,6 +27,9 @@ struct ba_scratch {
     struct ba_plane planes[2];
     uint16_t *blank;
     size_t n_blank;
+    uint16_t *flat;
+    int *runs;
+    size_t n_flat, n_runs;
 };
 
 void ba_path_free(struct ba_path *p);

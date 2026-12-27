@@ -10,6 +10,7 @@
 #define MASK_LIMIT ((size_t) 160 << 20)
 #define INDEX_FROM 2048
 #define PROGRAM_LIMIT 20000
+#define KEEP_FRAMES 16
 
 bool ba_vec_reserve(void *vec, int n, size_t size)
 {
@@ -193,7 +194,8 @@ static void check_kept(ASS_Renderer *r)
 
 static bool reuse(ASS_Renderer *r, struct ba_kept *k)
 {
-    if (!k->live || r->now < k->from || r->now >= k->until || k->used + 1 < r->trimmed)
+    if (!k->live || r->now < k->from || r->now >= k->until || k->used + 1 < r->trimmed ||
+        r->frame - k->used > KEEP_FRAMES)
         return false;
     if (!ba_vec_reserve(&r->draws, r->draws.n + k->sprite.n, sizeof(*r->draws.v)))
         return false;
@@ -656,6 +658,11 @@ static void trim_caches(ASS_Renderer *r)
         r->stale_fonts = false;
         r->config++;
     }
+    uint32_t age = r->mask_bytes > r->mask_limit / 2 ? KEEP_FRAMES :
+                   r->mask_bytes > r->mask_limit / 4 ? 8 * KEEP_FRAMES : 1000;
+    r->mask_bytes -= ba_map_tidy(&r->masks, r->frame, age);
+    r->mask_bytes -= ba_map_tidy(&r->clips, r->frame, age);
+    r->mask_bytes -= ba_map_tidy(&r->clipped, r->frame, age);
     if (r->mask_bytes > r->mask_limit) {
         r->mask_bytes = ba_map_trim(&r->masks, r->mask_limit / 2, r->frame);
         r->mask_bytes += ba_map_trim(&r->clips, r->mask_limit / 8, r->frame);
