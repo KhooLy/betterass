@@ -19,6 +19,7 @@
 #define EDGE_GROUP 64
 #define ROW_GROUP 32
 #define TILE 8
+#define RIM_LEAST 64
 #define ROW_LIMIT 1024
 #define INPUT_SETS 8
 
@@ -47,6 +48,16 @@ struct work {
 
 struct print {
     float m[3][4], at[4];
+};
+
+struct grid {
+    int w, h, pad_x, pad_y, stride, rows;
+};
+
+struct rim {
+    uint64_t *v;
+    int across, down, words;
+    double lo[2], hi[2];
 };
 
 struct run {
@@ -93,8 +104,8 @@ struct ass_gpu {
     VEC(struct part) parts;
     VEC(struct print) prints;
     VEC(struct work) lists[STAGES];
-    VEC(struct work) work;
     VEC(float) weights;
+    VEC(uint64_t) marks;
     size_t n_edge_cells, n_cells;
     bool broken;
 };
@@ -237,7 +248,8 @@ void ass_gpu_destroy(ASS_GPU *g)
         free(s->fresh.v);
     }
     void *lists[] = {
-        g->runs.v, g->layers.v, g->parts.v, g->prints.v, g->work.v, g->weights.v,
+        g->runs.v, g->layers.v, g->parts.v, g->prints.v, g->weights.v,
+        g->marks.v,
     };
     for (size_t i = 0; i < sizeof(lists) / sizeof(lists[0]); i++)
         free(lists[i]);
@@ -461,11 +473,19 @@ static int steps(int size, int step)
     return (size + step - 1) / step;
 }
 
+static struct grid grid_of(const struct ba_layer *l)
+{
+    int w = steps(l->w, l->step_x), h = steps(l->h, l->step_y);
+    int pad_x = l->pad_x / l->step_x, pad_y = l->pad_y / l->step_y;
+    return (struct grid) {w, h, pad_x, pad_y, w + 2 * pad_x + 2, h + 2 * pad_y};
+}
+
 static size_t edge_cells(const struct ba_layer *l)
 {
     if (!l->w)
         return 0;
-    return (size_t) (steps(l->w, l->step_x) + 2) * steps(l->h, l->step_y) * (l->n[1] ? 2 : 1);
+    struct grid at = grid_of(l);
+    return (size_t) at.stride * (at.rows + (l->n[1] ? at.h : 0));
 }
 
 static bool blurred(const struct ba_layer *l)
@@ -477,9 +497,141 @@ static size_t blur_cells(const struct ba_layer *l)
 {
     if (!blurred(l))
         return 0;
-    size_t w = steps(l->w + 2 * l->pad_x, l->step_x);
-    size_t h = steps(l->h + 2 * l->pad_y, l->step_y);
-    return 2 * w * h;
+    struct grid at = grid_of(l);
+    return (size_t) at.stride * at.rows;
+}
+
+static void mark_line(struct rim *rim, const double a[2], const double b[2])
+{
+    double far = fmax(fabs(b[0] - a[0]), fabs(b[1] - a[1]));
+    int n = far < TILE ? 1 : far / TILE + 1, x0 = (int) a[0] / TILE, y0 = (int) a[1] / TILE;
+    for (int i = 1; i <= n; i++) {
+        int x1 = (int) (a[0] + (b[0] - a[0]) * i / n) / TILE;
+        int y1 = (int) (a[1] + (b[1] - a[1]) * i / n) / TILE;
+        for (int y = y0 < y1 ? y0 : y1; y <= (y0 < y1 ? y1 : y0); y++) {
+            uint64_t *row = rim->v + y * rim->words;
+            row[x0 / 64] |= UINT64_C(1) << x0 % 64;
+            row[x1 / 64] |= UINT64_C(1) << x1 % 64;
+        }
+        x0 = x1;
+        y0 = y1;
+    }
+}
+
+static void widen(struct rim *rim, int times)
+{
+    while (times--) {
+        for (int y = 0; y < rim->down; y++) {
+            uint64_t *row = rim->v + y * rim->words, last = 0;
+            for (int i = 0; i < rim->words; i++) {
+                uint64_t v = row[i], next = i + 1 < rim->words ? row[i + 1] : 0;
+                row[i] = v | v << 1 | last >> 63 | v >> 1 | next << 63;
+                last = v;
+            }
+        }
+    }
+}
+
+static void heighten(struct rim *rim, int times)
+{
+    while (times--) {
+        for (int i = 0; i < rim->words; i++) {
+            uint64_t last = 0;
+            for (int y = 0; y < rim->down; y++) {
+                uint64_t *at = rim->v + y * rim->words + i, v = *at;
+                *at |= last | (y + 1 < rim->down ? at[rim->words] : 0);
+                last = v;
+            }
+        }
+    }
+}
+
+static void add_marked(ASS_GPU *g, int stage, int index, const struct rim *rim)
+{
+    int found = 0, n = rim->words * rim->down;
+    uint64_t end = rim->across % 64 ? (UINT64_C(1) << rim->across % 64) - 1 : UINT64_MAX;
+    for (int i = 0; i < n; i++) {
+        if (i % rim->words == rim->words - 1)
+            rim->v[i] &= end;
+        found += __builtin_popcountll(rim->v[i]);
+    }
+    struct work *to = add_work(g, stage, found);
+    for (int i = 0; to && i < n; i++) {
+        for (uint64_t v = rim->v[i]; v; v &= v - 1) {
+            int x = i % rim->words * 64 + __builtin_ctzll(v);
+            *to++ = (struct work) {index, i / rim->words << 16 | x};
+        }
+    }
+}
+
+static void mark_edge(struct rim *rim, const double a[2], const double b[2])
+{
+    bool inside = true;
+    for (int i = 0; i < 2; i++) {
+        inside = inside && fmin(a[i], b[i]) >= rim->lo[i] && fmax(a[i], b[i]) <= rim->hi[i];
+    }
+    if (inside) {
+        mark_line(rim, a, b);
+        return;
+    }
+    double cuts[6] = {0};
+    int n = 1;
+    for (int i = 0; i < 2; i++) {
+        for (int side = 0; side < 2 && a[i] != b[i]; side++) {
+            double t = ((side ? rim->hi[i] : rim->lo[i]) - a[i]) / (b[i] - a[i]);
+            if (t <= 0 || t >= 1)
+                continue;
+            int k = n++;
+            for (; cuts[k - 1] > t; k--)
+                cuts[k] = cuts[k - 1];
+            cuts[k] = t;
+        }
+    }
+    cuts[n] = 1;
+    double from[2], to[2];
+    for (int k = 0; k <= n; k++) {
+        for (int i = 0; i < 2; i++)
+            to[i] = fmin(fmax(a[i] + (b[i] - a[i]) * cuts[k], rim->lo[i]), rim->hi[i]);
+        if (k)
+            mark_line(rim, from, to);
+        memcpy(from, to, sizeof(from));
+    }
+}
+
+static void add_blur(ASS_GPU *g, const struct ba_layer *l, int index)
+{
+    const struct layer *at = &g->layers.v[index];
+    struct rim rim = {
+        .across = steps(at->small_w, TILE), .down = steps(at->small_h, TILE),
+        .words = steps(at->small_w, 64 * TILE),
+        .lo = {at->pad_x, at->pad_y}, .hi = {at->pad_x + at->w - 0.01, at->pad_y + at->h - 0.01},
+    };
+    if (rim.across * rim.down < RIM_LEAST) {
+        add_tiles(g, ACROSS, index, at->small_w, at->small_h);
+        add_tiles(g, DOWN, index, at->small_w, at->small_h);
+        return;
+    }
+    size_t size = rim.words * rim.down * sizeof(*rim.v);
+    if (!reserve(&g->marks, rim.words * rim.down, sizeof(*rim.v))) {
+        g->broken = true;
+        return;
+    }
+    rim.v = memset(g->marks.v, 0, size);
+    for (int side = 0; side < 2; side++) {
+        const struct ba_point *p = l->pts[side];
+        for (int i = 0; i + 1 < l->n[side]; i++) {
+            if (p[i].x == SKETCH_BREAK || p[i + 1].x == SKETCH_BREAK)
+                continue;
+            double a[2] = {p[i].x / l->step_x + at->pad_x, p[i].y / l->step_y + at->pad_y};
+            double b[2] = {p[i + 1].x / l->step_x + at->pad_x, p[i + 1].y / l->step_y + at->pad_y};
+            mark_edge(&rim, a, b);
+        }
+    }
+    widen(&rim, steps(at->reach_x + 1, TILE));
+    heighten(&rim, steps(at->reach_y + 1, TILE));
+    add_marked(g, DOWN, index, &rim);
+    heighten(&rim, steps(at->reach_y, TILE));
+    add_marked(g, ACROSS, index, &rim);
 }
 
 static int add_layer(ASS_GPU *g, const struct ba_layer *l)
@@ -492,28 +644,29 @@ static int add_layer(ASS_GPU *g, const struct ba_layer *l)
         return -1;
     }
     int index = g->layers.n - 1;
-    int w = steps(l->w, l->step_x), h = steps(l->h, l->step_y);
+    struct grid at = grid_of(l);
+    uint32_t cells = g->n_edge_cells;
     *out = (struct layer) {
-        .cells = {g->n_edge_cells, l->n[1] ? g->n_edge_cells + (w + 2) * h : 0},
-        .stride = w + 2, .w = w, .h = h,
-        .pad_x = l->pad_x / l->step_x, .pad_y = l->pad_y / l->step_y,
+        .cells = {
+            cells + at.pad_y * at.stride + at.pad_x,
+            l->n[1] ? cells + (uint32_t) (at.stride * at.rows) : 0,
+        },
+        .small = cells, .stride = at.stride, .w = at.w, .h = at.h,
+        .small_w = at.stride - 2, .small_h = at.rows, .pad_x = at.pad_x, .pad_y = at.pad_y,
         .step_x = l->step_x, .step_y = l->step_y,
         .blurred = blurred(l),
     };
     g->n_edge_cells += edge_cells(l);
     add_edges(g, l, index, 0);
     add_edges(g, l, index, 1);
-    struct work *to = add_work(g, SUM, steps(h, ROW_GROUP));
-    for (int y = 0; to && y < h; y += ROW_GROUP)
+    struct work *to = add_work(g, SUM, steps(at.h, ROW_GROUP));
+    for (int y = 0; to && y < at.h; y += ROW_GROUP)
         *to++ = (struct work) {index, y};
     if (!out->blurred)
         return index;
-    out->small_w = w + 2 * out->pad_x;
-    out->small_h = h + 2 * out->pad_y;
     out->kernel_x = add_kernel(g, l->var_x, l->soften, &out->reach_x);
     out->kernel_y = add_kernel(g, l->var_y, l->soften, &out->reach_y);
-    add_tiles(g, ACROSS, index, out->small_w, out->small_h);
-    add_tiles(g, DOWN, index, out->small_w, out->small_h);
+    add_blur(g, l, index);
     return index;
 }
 
@@ -729,6 +882,28 @@ static void next_inputs(ASS_GPU *g)
         continue;
 }
 
+static bool send_work(ASS_GPU *g, uint32_t edges)
+{
+    struct work heads[STAGES];
+    int n = STAGES;
+    for (int i = 0; i < STAGES; i++) {
+        heads[i] = (struct work) {n, g->lists[i].n};
+        n += g->lists[i].n;
+    }
+    heads[CLEAR].what = edges;
+    if (!fit_buffer(g, WORK, n * sizeof(*heads)))
+        return false;
+    write_input(g, WORK, 0, heads, sizeof(heads));
+    size_t at = sizeof(heads);
+    for (int i = 0; i < STAGES; i++) {
+        size_t size = g->lists[i].n * sizeof(*heads);
+        if (size)
+            write_input(g, WORK, at, g->lists[i].v, size);
+        at += size;
+    }
+    return true;
+}
+
 static bool flush(ASS_GPU *g)
 {
     if (!g->parts.n)
@@ -738,38 +913,22 @@ static bool flush(ASS_GPU *g)
         struct layer *l = &g->layers.v[i];
         if (!l->blurred)
             continue;
-        l->small = g->n_edge_cells;
-        l->wide = l->small + l->small_w * l->small_h;
-        g->n_edge_cells = l->wide + l->small_w * l->small_h;
+        l->wide = g->n_edge_cells;
+        g->n_edge_cells += l->stride * l->small_h;
     }
     size_t edges = total - g->n_cells;
-    g->work.n = 0;
-    bool ok = !g->broken && reserve(&g->work, STAGES, sizeof(*g->work.v));
-    if (ok)
-        g->work.n = STAGES;
-    for (int i = 0; ok && i < STAGES; i++) {
-        int n = g->lists[i].n;
-        ok = reserve(&g->work, g->work.n + n, sizeof(*g->work.v));
-        if (!ok)
-            break;
-        g->work.v[i] = (struct work) {g->work.n, n};
-        if (n)
-            memcpy(g->work.v + g->work.n, g->lists[i].v, n * sizeof(*g->work.v));
-        g->work.n += n;
-    }
-    if (ok) {
-        g->work.v[CLEAR].what = edges;
-    }
     next_inputs(g);
-    ok = ok && fit_buffer(g, CELLS, (total ? total : 1) * 4) &&
+    bool ok = !g->broken && fit_buffer(g, CELLS, (total ? total : 1) * 4) &&
          send_points(g) &&
          send(g, LAYERS, g->layers.v, g->layers.n * sizeof(*g->layers.v)) &&
          send(g, PARTS, g->parts.v, g->parts.n * sizeof(*g->parts.v)) &&
          send(g, PRINTS, g->prints.v, g->prints.n * sizeof(*g->prints.v)) &&
-         send(g, WORK, g->work.v, g->work.n * sizeof(*g->work.v)) &&
+         send_work(g, edges) &&
          send(g, WEIGHTS, g->weights.v, g->weights.n * sizeof(*g->weights.v));
-    for (int i = 0; ok && i < STAGES; i++)
-        run_stage(g, i, i == CLEAR ? (edges + CLEAR_GROUP - 1) / CLEAR_GROUP : g->lists[i].n);
+    if (ok)
+        run_stage(g, CLEAR, (edges + CLEAR_GROUP - 1) / CLEAR_GROUP);
+    for (int i = EDGES; ok && i < STAGES; i++)
+        run_stage(g, i, g->lists[i].n);
     for (int i = 0; i < STAGES; i++)
         g->lists[i].n = 0;
     g->n_points = g->runs.n = g->layers.n = g->parts.n = 0;

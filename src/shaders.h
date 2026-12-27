@@ -41,7 +41,7 @@ static const char common_glsl[] =
 "{\n"
 "    if (p.x < 0 || p.y < 0 || p.x >= layers[i].small_w || p.y >= layers[i].small_h)\n"
 "        return 0.0;\n"
-"    return uintBitsToFloat(cells[base + uint(p.y * layers[i].small_w + p.x)]);\n"
+"    return uintBitsToFloat(cells[base + uint(p.y * layers[i].stride + p.x)]);\n"
 "}\n"
 "#endif\n";
 
@@ -205,7 +205,7 @@ static const char blur_glsl[] =
 "        sum += weights[kernel + abs(k)] * small(i, layers[i].wide, p + ivec2(0, k));\n"
 "    uint to = layers[i].small;\n"
 "#endif\n"
-"    cells[to + uint(p.y * layers[i].small_w + p.x)] = floatBitsToUint(sum);\n"
+"    cells[to + uint(p.y * layers[i].stride + p.x)] = floatBitsToUint(sum);\n"
 "}\n";
 
 static const char paint_glsl[] =
