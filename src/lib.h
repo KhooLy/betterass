@@ -15,6 +15,7 @@ struct hy_font_blob {
 
 struct ass_library {
     char *fonts_dir;
+    bool fonts_dir_loaded;
     int extract_fonts;
     char **overrides;
     struct hy_font_blob *fonts;

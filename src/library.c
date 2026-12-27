@@ -80,6 +80,7 @@ void ass_set_fonts_dir(ASS_Library *lib, const char *dir)
 {
     free(lib->fonts_dir);
     lib->fonts_dir = dir ? strdup(dir) : NULL;
+    lib->fonts_dir_loaded = false;
 }
 
 void ass_set_extract_fonts(ASS_Library *lib, int extract)
