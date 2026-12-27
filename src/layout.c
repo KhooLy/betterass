@@ -1513,7 +1513,6 @@ bool ba_layout_event(struct ba_eval *s)
     struct ba_dvec dev = place(&t, left);
 
     struct ba_sprite sp = {
-        .event = s->event,
         .first = desk->draws.n,
         .top = dev.y - desk->lines.v[0].asc - t.pad_top,
         .height = t.height + t.pad_bottom + t.pad_top,

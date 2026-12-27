@@ -402,6 +402,7 @@ static void gather_sprite(ASS_Renderer *r, const struct ba_pending *p)
     if (!sp)
         return;
     *sp = desk->sprites.v[p->sprite];
+    sp->event = &r->track->events[p->event];
     int from = sp->first;
     sp->first = r->draws.n;
     if (!ba_vec_reserve(&r->draws, r->draws.n + sp->n, sizeof(*r->draws.v))) {
