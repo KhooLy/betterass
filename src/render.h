@@ -8,6 +8,8 @@
 #include "sheet.h"
 #include "sketch.h"
 
+#define BA_VEC(type) struct { type *v; int n, cap; }
+
 enum ba_effect { FX_NONE, FX_K, FX_KF, FX_KO };
 
 enum {
@@ -125,6 +127,8 @@ struct ba_draw {
     struct ba_filter filter;
     uint32_t c[4];
     int effect, brk;
+    int look, want;
+    bool reset;
     int x, y;
     struct ba_rect crop;
     struct ba_mask *mask;
@@ -158,7 +162,7 @@ struct ba_sprite {
     struct ba_clip_mask *vclip;
     int left, top, width, height, shift;
     int dir;
-    bool collides;
+    bool collides, varies;
     uint32_t back_color;
     int back_x, back_y;
     struct ba_sheet *sheet;
@@ -175,18 +179,31 @@ struct ba_picture {
     struct ba_sheet *sheet;
 };
 
+enum ba_scroll { SCROLL_LR, SCROLL_RL, SCROLL_TB, SCROLL_BT };
+
+struct ba_pose {
+    double pos_x, pos_y, org_x, org_y;
+    double screen_x, screen_y, border_x, border_y, blur_x, blur_y;
+    double scroll_shift;
+    const char *vclip;
+    int vclip_len, vclip_scale;
+    int clip[4];
+    int scroll_y0, scroll_y1;
+    int evt, wrap, alignment, encoding;
+};
+
 struct ba_kept {
     ASS_Event event;
     struct ba_program **prog;
     struct ba_sprite sprite;
     struct ba_draw *draws;
+    BA_VEC(struct ba_look) looks;
+    struct ba_pose pose;
     int cap;
     long long from, until;
     uint32_t used, seen;
-    bool live;
+    bool live, posed;
 };
-
-#define BA_VEC(type) struct { type *v; int n, cap; }
 
 struct ba_settings {
     int frame_w, frame_h, storage_w, storage_h;
@@ -322,7 +339,7 @@ struct ba_eval {
     bool reset;
     long long until;
 
-    enum { SCROLL_LR, SCROLL_RL, SCROLL_TB, SCROLL_BT } scroll;
+    enum ba_scroll scroll;
     double scroll_shift;
     int scroll_y0, scroll_y1;
 
@@ -366,6 +383,8 @@ struct ba_vec ba_layout_res(const ASS_Renderer *r);
 bool ba_eval_event(struct ba_eval *s, struct ba_desk *desk, ASS_Event *event,
                    const struct ba_program *prog);
 bool ba_layout_event(struct ba_eval *s);
+bool ba_repaint(struct ba_draw *w, const struct ba_look *looks);
+struct ba_pose ba_pose_of(const struct ba_eval *s);
 
 struct ba_shape *ba_drawing_shape(struct ba_desk *desk, const char *text, int len);
 struct ba_lod *ba_find_lod(struct ba_desk *desk, uint32_t id, int side,

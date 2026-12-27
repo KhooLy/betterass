@@ -475,6 +475,17 @@ static void run_op(struct ba_eval *s, const struct ba_op *op, double k)
 #undef MIX
 }
 
+struct ba_pose ba_pose_of(const struct ba_eval *s)
+{
+    return (struct ba_pose) {
+        s->pos_x, s->pos_y, s->org_x, s->org_y,
+        s->screen_x, s->screen_y, s->border_x, s->border_y, s->blur_x, s->blur_y,
+        s->scroll_shift, s->vclip, s->vclip_len, s->vclip_scale,
+        {s->clip[0], s->clip[1], s->clip[2], s->clip[3]},
+        s->scroll_y0, s->scroll_y1, s->evt, s->wrap, s->alignment, s->encoding,
+    };
+}
+
 static struct ba_cell *add_cell(struct ba_eval *s, uint32_t cp)
 {
     struct ba_cell *c = ba_push(&s->desk->cells);

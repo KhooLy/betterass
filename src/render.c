@@ -97,8 +97,10 @@ static uint64_t fold(uint64_t h, const void *data, size_t len)
 
 static void free_kept(struct ba_kept **k)
 {
-    if (*k)
+    if (*k) {
         free((*k)->draws);
+        free((*k)->looks.v);
+    }
     free(*k);
     *k = NULL;
 }
@@ -157,7 +159,7 @@ static struct ba_kept *kept_of(ASS_Renderer *r, const ASS_Event *e)
     size_t same = offsetof(ASS_Event, render_priv);
     if (memcmp(&k->event, e, same)) {
         memcpy(&k->event, e, same);
-        k->live = false;
+        k->live = k->posed = false;
         k->prog = NULL;
     }
     if (r->frame - k->seen > KEEP_FRAMES)
@@ -168,12 +170,14 @@ static struct ba_kept *kept_of(ASS_Renderer *r, const ASS_Event *e)
     return k;
 }
 
+static bool in_reach(const ASS_Renderer *r, const struct ba_kept *k)
+{
+    return k->used + 1 >= r->trimmed && r->frame - k->used <= KEEP_BRIEF;
+}
+
 static bool reuse(struct ba_desk *desk, struct ba_kept *k)
 {
     ASS_Renderer *r = desk->r;
-    if (!k->live || r->now < k->from || r->now >= k->until || k->used + 1 < r->trimmed ||
-        r->frame - k->used > KEEP_BRIEF)
-        return false;
     if (!ba_vec_reserve(&desk->draws, desk->draws.n + k->sprite.n, sizeof(*desk->draws.v)))
         return false;
     struct ba_sprite *sp = ba_push(&desk->sprites);
@@ -191,12 +195,43 @@ static bool reuse(struct ba_desk *desk, struct ba_kept *k)
     return true;
 }
 
-static void keep(struct ba_desk *desk, struct ba_kept *k, long long until)
+static bool same_shape(const struct ba_look *a, const struct ba_look *b)
+{
+    size_t rest = offsetof(struct ba_look, be);
+    return !memcmp(a, b, offsetof(struct ba_look, c)) &&
+           !memcmp(&a->be, &b->be, offsetof(struct ba_look, fade) - rest);
+}
+
+static bool recolor(struct ba_desk *desk, struct ba_kept *k, const struct ba_eval *s)
+{
+    ASS_Renderer *r = desk->r;
+    if (!k->posed || !in_reach(r, k) || k->looks.n != desk->looks.n)
+        return false;
+    struct ba_pose pose = ba_pose_of(s);
+    if (memcmp(&pose, &k->pose, sizeof(pose)))
+        return false;
+    for (int i = 0; i < k->looks.n; i++) {
+        if (!same_shape(&k->looks.v[i], &desk->looks.v[i]))
+            return false;
+    }
+    k->live = k->posed = false;
+    for (int i = 0; i < k->sprite.n; i++) {
+        if (!ba_repaint(&k->draws[i], desk->looks.v))
+            return false;
+    }
+    k->posed = true;
+    k->from = r->now;
+    k->until = s->until;
+    k->live = s->until > r->now + 1;
+    return reuse(desk, k);
+}
+
+static void keep(struct ba_desk *desk, struct ba_kept *k, const struct ba_eval *s)
 {
     ASS_Renderer *r = desk->r;
     const struct ba_sprite *sp = &desk->sprites.v[desk->sprites.n - 1];
-    k->live = false;
-    if (until <= r->now + 1)
+    k->live = k->posed = false;
+    if (s->until <= r->now + 1 && (sp->varies || sp->sheet))
         return;
     if (sp->n > k->cap) {
         struct ba_draw *d = realloc(k->draws, sp->n * sizeof(*d));
@@ -208,14 +243,21 @@ static void keep(struct ba_desk *desk, struct ba_kept *k, long long until)
     for (int i = 0; i < sp->n; i++) {
         k->draws[i] = desk->draws.v[sp->first + i];
         k->draws[i].fresh = k->draws[i].fresh_rim = false;
+        k->draws[i].n = 0;
         if (!k->draws[i].mask)
             return;
     }
     k->sprite = *sp;
     k->from = r->now;
-    k->until = until;
+    k->until = s->until;
     k->used = r->frame;
-    k->live = true;
+    k->live = s->until > r->now + 1;
+    if (sp->varies || sp->sheet || !ba_vec_reserve(&k->looks, desk->looks.n, sizeof(*k->looks.v)))
+        return;
+    memcpy(k->looks.v, desk->looks.v, desk->looks.n * sizeof(*k->looks.v));
+    k->looks.n = desk->looks.n;
+    k->pose = ba_pose_of(s);
+    k->posed = true;
 }
 
 static struct ba_dvec corner(const struct ba_item *it)
@@ -249,7 +291,8 @@ static bool draw_event(struct ba_desk *desk, ASS_Event *e)
 {
     ASS_Renderer *r = desk->r;
     struct ba_kept *k = kept_of(r, e);
-    if (k && reuse(desk, k))
+    if (k && k->live && in_reach(r, k) && r->now >= k->from && r->now < k->until &&
+        reuse(desk, k))
         return true;
     struct ba_sheet *sheet = ba_sheet_of(e);
     const char *text = e->Text;
@@ -267,12 +310,16 @@ static bool draw_event(struct ba_desk *desk, ASS_Event *e)
         k->prog = slot;
     const struct ba_program *prog = slot ? *slot : NULL;
     struct ba_eval state;
-    if (!prog || !ba_eval_event(&state, desk, e, prog) || !ba_layout_event(&state))
+    if (!prog || !ba_eval_event(&state, desk, e, prog))
+        return false;
+    if (k && recolor(desk, k, &state))
+        return true;
+    if (!ba_layout_event(&state))
         return false;
     if (sheet)
         place_sheet(desk, sheet);
     if (k)
-        keep(desk, k, state.until);
+        keep(desk, k, &state);
     return true;
 }
 

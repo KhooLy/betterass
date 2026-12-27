@@ -1464,6 +1464,24 @@ static int seen_parts(const struct ba_draw *w)
     return fill | ((w->c[2] & 0xff) != 0xff) << 1 | ((w->c[3] & 0xff) != 0xff) << 2;
 }
 
+static void paint(struct ba_draw *w, const struct ba_look *l)
+{
+    for (int i = 0; i < 4; i++)
+        w->c[i] = ba_fade(l->c[i], l->fade);
+    if (w->reset) {
+        uint32_t first = w->c[0];
+        w->c[0] = w->c[1];
+        w->c[1] = first;
+    }
+}
+
+bool ba_repaint(struct ba_draw *w, const struct ba_look *looks)
+{
+    const struct ba_look *l = &looks[w->look];
+    paint(w, l);
+    return draw_flags(l, w->effect) == w->filter.flags && seen_parts(w) == w->want;
+}
+
 static bool start_draw(struct drawer *d, const struct ba_cell *c)
 {
     struct ba_desk *desk = d->t->desk;
@@ -1476,14 +1494,10 @@ static bool start_draw(struct drawer *d, const struct ba_cell *c)
         .filter = make_filter(d->t, l, draw_flags(l, c->effect)),
         .effect = c->effect,
         .brk = c->timing > 0,
+        .look = c->look,
+        .reset = c->reset,
     };
-    for (int i = 0; i < 4; i++)
-        d->cur->c[i] = ba_fade(l->c[i], l->fade);
-    if (c->reset) {
-        uint32_t first = d->cur->c[0];
-        d->cur->c[0] = d->cur->c[1];
-        d->cur->c[1] = first;
-    }
+    paint(d->cur, l);
     if (d->t->s->look.border_style == 4)
         d->cur->c[3] |= 0xff;
     d->box = (struct bounds) {1e9, 1e9, -1e9, -1e9};
@@ -1496,7 +1510,8 @@ static bool start_draw(struct drawer *d, const struct ba_cell *c)
     bool sharp = (flags & MASK_BORDER) && !(flags & MASK_BOX);
     d->steps = sharp ? 8 : steps;
     d->rim_steps = sharp ? steps : d->steps;
-    d->want = desk->ahead ? 7 : seen_parts(d->cur);
+    d->want = d->cur->want = desk->ahead ? 7 : seen_parts(d->cur);
+    d->sp->varies |= !d->want || c->effect;
     desk->key.n = desk->rim_key.n = 0;
     return true;
 }
@@ -1600,7 +1615,7 @@ bool ba_layout_event(struct ba_eval *s)
     if (unseen(s)) {
         struct ba_sprite *none = ba_push(&desk->sprites);
         if (none)
-            *none = (struct ba_sprite) {.first = desk->draws.n, .dir = 1};
+            *none = (struct ba_sprite) {.first = desk->draws.n, .dir = 1, .varies = true};
         return none;
     }
     struct layout t = {.r = r, .desk = desk, .s = s, .cells = desk->cells.v, .n = desk->cells.n};
@@ -1636,6 +1651,7 @@ bool ba_layout_event(struct ba_eval *s)
         .width = (t.x1 - t.x0) * r->par + 2 * t.pad_x + 0.5,
         .dir = (s->alignment & 12) == VALIGN_SUB ? -1 : 1,
         .collides = s->collides,
+        .varies = s->look.border_style == 4,
     };
     place_clip(&t, &sp);
     if (!add_draws(&t, &sp, dev))
