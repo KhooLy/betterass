@@ -12,6 +12,8 @@
 
 #define STROKE_UNIT 16
 #define MIN_Z (1.0 / 16)
+#define BRIEF_EVENT 100
+#define BORDER_STEPS 16.0
 #define CROP_GRID 64
 #define WORTH_CROP 0.75
 #define SIGMA_STEPS 4
@@ -1124,6 +1126,17 @@ static void key_corners(void *key, double m[3][3], struct ba_rect box, int ox, i
     }
 }
 
+static bool moving(const struct ba_eval *s)
+{
+    return s->r->fast && !s->r->want_scene &&
+           (s->until <= s->now + 1 || s->event->Duration <= BRIEF_EVENT);
+}
+
+static double round_border(double v)
+{
+    return v > 0 ? exp2(rint(log2(v) * BORDER_STEPS) / BORDER_STEPS) : 0;
+}
+
 static struct ba_stroke *find_stroke(const struct layout *t, const struct ba_look *l,
                                      const struct ba_cell *c, struct ba_shape *shape,
                                      double m[3][3], double grow[2], int ord[2])
@@ -1144,6 +1157,10 @@ static struct ba_stroke *find_stroke(const struct layout *t, const struct ba_loo
     frexp(w * (greater(fabs(m[0][1]), fabs(m[1][1])) + fabs(m[2][1]) * reach), &ord[1]);
     bx = ldexp(bx, ord[0]);
     by = ldexp(by, ord[1]);
+    if (moving(t->s)) {
+        bx = round_border(bx);
+        by = round_border(by);
+    }
     if (!(bx < BA_COORD_MAX && by < BA_COORD_MAX))
         return NULL;
     struct stroke_key key = {shape->id, ord[0], ord[1],
@@ -1397,6 +1414,10 @@ static double finest_sigma(const struct ba_filter *f)
 
 void ba_pick_lods(struct ba_desk *desk, struct ba_item *items, const struct ba_draw *w)
 {
+    if (w->cast) {
+        ba_find_letters(desk, items, w);
+        return;
+    }
     double sigma = finest_sigma(&w->filter);
     bool sharp = (w->filter.flags & (MASK_BORDER | MASK_BOX)) == MASK_BORDER;
     for (int i = 0; i < w->n; i++) {
@@ -1431,6 +1452,7 @@ static void finish_draw(struct drawer *d)
     struct ba_draw *w = d->cur;
     if (!w)
         return;
+    w->cast = moving(d->t->s) && w->n && ba_letters_fit(desk->items.v + w->first, w);
     if (desk->ahead)
         ba_pick_lods(desk, desk->items.v + w->first, w);
     if (!w->n || desk->ahead || !fit_crop(d)) {
@@ -1440,7 +1462,7 @@ static void finish_draw(struct drawer *d)
     }
     if (w->effect == FX_KF)
         w->brk = lround(d->left + d->timing / 64.0 * r->par);
-    key_int(&desk->key, d->want);
+    key_int(&desk->key, d->want | w->cast << 8);
     for (size_t i = 0; i < sizeof(w->filter) / 4; i++)
         key_int(&desk->key, ((int *) &w->filter)[i]);
     bool whole = w->crop.x0 == -(1 << 20);
@@ -1454,7 +1476,7 @@ static void finish_draw(struct drawer *d)
         w->mask->id = ba_new_id(r);
         w->fresh = true;
         ba_map_publish(&r->masks, w->mask);
-        if (whole && desk->rim_key.n && (d->want & 6) && !r->want_scene)
+        if (whole && !w->cast && desk->rim_key.n && (d->want & 6) && !r->want_scene)
             find_rim(r, desk, w);
         ba_pick_lods(desk, desk->items.v + w->first, w);
     }

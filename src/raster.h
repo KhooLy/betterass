@@ -64,6 +64,7 @@ void ba_path_bounds(const struct ba_path *p, float box[4]);
 bool ba_raster(struct ba_scratch *s, struct ba_bitmap *b, struct ba_rect crop);
 bool ba_bitmap_within(const struct ba_bitmap *a, const struct ba_bitmap *b, int slack);
 void ba_bitmap_max(struct ba_bitmap *dst, const struct ba_bitmap *src);
+bool ba_bitmap_join(struct ba_bitmap *a, struct ba_bitmap *b);
 void ba_bitmap_cut(struct ba_bitmap *dst, const struct ba_bitmap *hole);
 bool ba_bitmap_shift(struct ba_bitmap *out, const struct ba_bitmap *src, double dx, double dy);
 bool ba_bitmap_mul(struct ba_bitmap *out, const struct ba_bitmap *a,

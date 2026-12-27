@@ -26,7 +26,7 @@ static void drop_lod(void *v)
     ba_path_free(&l->path);
     for (int i = 0; i < BA_STAMPS; i++) {
         if (l->held)
-            *l->held -= 4 * (size_t) l->stamps[i].w * l->stamps[i].h;
+            *l->held -= 2 * (size_t) l->stamps[i].w * l->stamps[i].h;
         ba_stamp_free(&l->stamps[i]);
     }
 }
@@ -102,6 +102,7 @@ void ba_mask_maps(ASS_Renderer *r)
     ba_map_init(&r->shapes, sizeof(struct ba_shape), drop_shape, NULL);
     ba_map_init(&r->strokes, sizeof(struct ba_stroke), drop_stroke, NULL);
     ba_map_init(&r->lods, sizeof(struct ba_lod), drop_lod, NULL);
+    ba_map_init(&r->letters, sizeof(struct ba_letter), ba_letter_drop, ba_letter_size);
     ba_map_init(&r->shaped, 16, drop_block, NULL);
     ba_map_init(&r->fonts_by_name, 16, NULL, NULL);
     ba_map_init(&r->glyph_ids, 16, NULL, NULL);
@@ -212,7 +213,7 @@ static const struct ba_stamp *find_stamp(struct ba_scratch *s, struct ba_lod *l,
         return NULL;
     if (!ba_stamp_make(s, t, &l->path, l->box, ldexp(l->scale, level)))
         return NULL;
-    __atomic_add_fetch(l->held, 4 * (size_t) t->w * t->h, __ATOMIC_RELAXED);
+    __atomic_add_fetch(l->held, 2 * (size_t) t->w * t->h, __ATOMIC_RELAXED);
     __atomic_store_n(&t->state, STAMP_READY, __ATOMIC_RELEASE);
     return t;
 }
@@ -322,7 +323,7 @@ static void border_path(struct ba_scratch *s, const struct ba_draw *d, int side)
     }
 }
 
-static bool join(struct ba_bitmap *a, struct ba_bitmap *b)
+bool ba_bitmap_join(struct ba_bitmap *a, struct ba_bitmap *b)
 {
     if (!b->px)
         return true;
@@ -382,7 +383,7 @@ static void raster_border(struct ba_scratch *s, const struct ba_draw *d,
             ba_raster_soft(s, &side[k], d->crop, soft);
         }
     }
-    join(&side[0], &side[1]);
+    ba_bitmap_join(&side[0], &side[1]);
     ba_bitmap_free(&side[1]);
     *out = side[0];
 }
@@ -664,7 +665,9 @@ static void mask_job(void *ctx, int i, int worker)
     const struct ba_soft soft = ba_soft(p.vx, p.vy, d->filter.be), sharp = {0};
     const struct ba_draw fill = cropped(d, &m->area, p.soft_fill), edge = cropped(d, &m->area, true);
 
-    if (p.fill) {
+    if (p.fill && d->cast) {
+        ba_cast_letters(&m->fill, &fill, false);
+    } else if (p.fill) {
         struct ba_soft left = p.soft_fill ? soft : sharp;
         if (!stamp_fill(s, &fill, &m->fill, &left)) {
             fill_path(s, &fill);
@@ -674,7 +677,9 @@ static void mask_job(void *ctx, int i, int worker)
     }
     if (p.see_edge || (p.edge && p.see_shadow)) {
         struct ba_soft left = soft;
-        if (d->rim) {
+        if (d->cast) {
+            ba_cast_letters(&m->border, &edge, true);
+        } else if (d->rim) {
             int x = d->x - d->rim_x, y = d->y - d->rim_y;
             copy_part(&m->border, &d->rim->b, pad(m->area.have, -x, -y, x, y));
             m->border.x += d->rim_x - d->x;
@@ -685,7 +690,7 @@ static void mask_job(void *ctx, int i, int worker)
         } else {
             raster_border(s, &edge, &m->border, &left);
         }
-        if (!d->rim)
+        if (!d->rim && !d->cast)
             ba_bitmap_blur(s, &m->border, &left);
     }
 
@@ -749,7 +754,10 @@ void ba_run_shape_jobs(ASS_Renderer *r)
 {
     ba_pool_run(r->pool, stroke_job, r, r->stroke_jobs.n);
     ba_pool_run(r->pool, lod_job, r, r->lod_jobs.n);
-    r->stroke_jobs.n = r->lod_jobs.n = 0;
+    ba_pool_run(r->pool, ba_letter_job, r, r->letter_jobs.n);
+    for (int i = 0; i < r->letter_jobs.n; i++)
+        r->mask_bytes += ba_letter_size(r->letter_jobs.v[i]);
+    r->stroke_jobs.n = r->lod_jobs.n = r->letter_jobs.n = 0;
 }
 
 static void clear_grown(ASS_Renderer *r)

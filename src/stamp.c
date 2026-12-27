@@ -81,7 +81,7 @@ bool ba_stamp_make(struct ba_scratch *s, struct ba_stamp *t, const struct ba_pat
         return false;
     int stride = all.x1;
     uint8_t *flat = calloc(2 * (size_t) stride, all.y1);
-    t->px = calloc((size_t) stride * all.y1, 4);
+    t->px = calloc((size_t) stride * all.y1 + 1, 2);
     if (!flat || !t->px) {
         free(flat);
         free(t->px);
@@ -101,8 +101,7 @@ bool ba_stamp_make(struct ba_scratch *s, struct ba_stamp *t, const struct ba_pat
     for (int y = 0; y < all.y1 - 1; y++) {
         const uint8_t *a = soft + (size_t) y * stride, *c = a + stride;
         for (int x = 0; x < stride - 1; x++)
-            t->px[(size_t) y * stride + x] = a[x] | a[x + 1] << 8 | c[x] << 16 |
-                                             (uint32_t) c[x + 1] << 24;
+            t->px[(size_t) y * stride + x] = a[x] | c[x] << 8;
     }
     free(flat);
     t->w = all.x1;
@@ -136,15 +135,50 @@ static bool invert(double out[3][3], const double m[3][3])
     return true;
 }
 
-bool ba_stamp_aim(struct ba_cast *c, const struct ba_stamp *t, const double m[3][3],
-                  const float box[4], struct ba_soft *soft)
+bool ba_stamp_fits(const double m[3][3], const float box[4], double bend, double *sx, double *sy)
 {
     struct slope d;
-    double back[3][3], k = SPREAD / (t->scale * t->scale);
-    if (!slope_at(&d, m, box) || !invert(back, m))
+    if (!slope_at(&d, m, box))
         return false;
-    soft->var_x = fmax(soft->var_x + PIXEL - k * (d.xx * d.xx + d.xy * d.xy), 0);
-    soft->var_y = fmax(soft->var_y + PIXEL - k * (d.yx * d.yx + d.yy * d.yy), 0);
+    double w = box[2] - box[0], h = box[3] - box[1];
+    *sx = hypot(d.xx, d.yx);
+    *sy = hypot(d.xy, d.yy);
+    return (w * fabs(d.xx) + h * fabs(d.xy)) * d.tilt <= bend &&
+           fabs(d.xx * d.yy - d.xy * d.yx) > 0.5 * *sx * *sy && *sx < 4 * *sy && *sy < 4 * *sx;
+}
+
+bool ba_stamp_pack(struct ba_stamp *t, const struct ba_bitmap *b, double scale)
+{
+    int w = b->w + 3, h = b->h + 3;
+    if (!b->px || !(t->px = calloc((size_t) w * h + 1, 2)))
+        return false;
+    uint8_t *flat = calloc(w + 1, h + 1);
+    if (!flat) {
+        ba_stamp_free(t);
+        return false;
+    }
+    int stride = w + 1;
+    for (int y = 0; y < b->h; y++)
+        memcpy(flat + (size_t) (y + 2) * stride + 2, b->px + (size_t) y * b->stride, b->w);
+    for (int y = 0; y < h; y++) {
+        const uint8_t *a = flat + (size_t) y * stride, *c = a + stride;
+        for (int x = 0; x < w; x++)
+            t->px[(size_t) y * w + x] = a[x] | c[x] << 8;
+    }
+    free(flat);
+    t->w = w;
+    t->h = h;
+    t->x = b->x - 2;
+    t->y = b->y - 2;
+    t->scale = scale;
+    return true;
+}
+
+bool ba_stamp_place(struct ba_cast *c, const struct ba_stamp *t, const double m[3][3])
+{
+    double back[3][3];
+    if (!invert(back, m))
+        return false;
     for (int j = 0; j < 3; j++) {
         c->m[0][j] = back[0][j] * t->scale - (t->x + 0.5) * back[2][j];
         c->m[1][j] = back[1][j] * t->scale - (t->y + 0.5) * back[2][j];
@@ -171,12 +205,26 @@ bool ba_stamp_aim(struct ba_cast *c, const struct ba_stamp *t, const double m[3]
     return true;
 }
 
+bool ba_stamp_aim(struct ba_cast *c, const struct ba_stamp *t, const double m[3][3],
+                  const float box[4], struct ba_soft *soft)
+{
+    struct slope d;
+    double k = SPREAD / (t->scale * t->scale);
+    if (!slope_at(&d, m, box) || !ba_stamp_place(c, t, m))
+        return false;
+    soft->var_x = fmax(soft->var_x + PIXEL - k * (d.xx * d.xx + d.xy * d.xy), 0);
+    soft->var_y = fmax(soft->var_y + PIXEL - k * (d.yx * d.yx + d.yy * d.yy), 0);
+    return true;
+}
+
 struct walk {
     int32_t u, v, du, dv;
 };
 
+typedef uint8_t bytes __attribute__((vector_size(LANES)));
+
 KERNEL("avx2", void, add_span,
-       (uint8_t *restrict d, const uint32_t *restrict px, int w, int h, struct walk k, int n),
+       (uint8_t *restrict d, const uint16_t *restrict px, int w, int h, struct walk k, int n),
        (d, px, w, h, k, n))
 {
     ints lane, zero = {0}, right = zero + (w - 1), low = zero + (h - 1);
@@ -190,33 +238,40 @@ KERNEL("avx2", void, add_span,
         at_y = (ints) PICK(at_y > zero, at_y, zero);
         at_y = (ints) PICK(at_y < low, at_y, low);
         ints at = (ints) ((shorts) at_y * (uint16_t) w) + at_x;
-        for (int i = 0; i < LANES; i++)
-            texel[i] = px[at[i]];
-        ints fx = u >> 8 & 255, fy = v >> 8 & 255;
-        shorts sx = (shorts) (fx | fx << 16);
-        shorts sy = (shorts) ((256 - fy) | fy << 16);
-        shorts left = (shorts) (texel & 0xff00ff), next = (shorts) texel >> 8;
-        shorts row = (left * (256 - sx) + next * sx) >> 8;
-        ints sum = (ints) (row * sy);
-        sum = ((sum & 0xffff) + (sum >> 16 & 0xffff) + 128) >> 8;
         for (int i = 0; i < LANES; i++) {
-            int all = d[x + i] + sum[i];
-            d[x + i] = all < 255 ? all : 255;
+            int32_t pair;
+            memcpy(&pair, px + at[i], 4);
+            texel[i] = pair;
         }
+        ints fx = u >> 8 & 255, fy = v >> 8 & 255;
+        shorts sy = (shorts) (fy | fy << 16);
+        shorts sx = (shorts) ((256 - fx) | fx << 16);
+        shorts top = (shorts) (texel & 0xff00ff), below = (shorts) texel >> 8;
+        shorts mixed = (top * (256 - sy) + below * sy) >> 8;
+        ints sum = (ints) (mixed * sx);
+        sum = ((sum & 0xffff) + (sum >> 16 & 0xffff) + 128) >> 8;
+        bytes old;
+        memcpy(&old, d + x, LANES);
+        sum += __builtin_convertvector(old, ints);
+        sum = (ints) PICK(sum < 255, sum, zero + 255);
+        old = __builtin_convertvector(sum, bytes);
+        memcpy(d + x, &old, LANES);
         u += k.du * LANES;
         v += k.dv * LANES;
     }
 }
 
-static void narrow(double *from, double *to, double at, double step, double most)
+static void clip_walk(double *from, double *to, double at, double step, double most)
 {
-    double a = -at / step, b = (most - at) / step;
     if (fabs(step) < 1e-9) {
-        a = at > 0 && at < most ? -1e9 : 1e9;
-        b = -a;
+        if (at <= 0 || at >= most)
+            *to = -1e9;
+        return;
     }
-    *from = fmax(*from, fmin(a, b));
-    *to = fmin(*to, fmax(a, b));
+    double per = 1 / step, a = -at * per, b = (most - at) * per;
+    double lo = a < b ? a : b, hi = a < b ? b : a;
+    *from = lo > *from ? lo : *from;
+    *to = hi < *to ? hi : *to;
 }
 
 static void cast(struct ba_bitmap *out, const struct ba_cast *c)
@@ -228,24 +283,35 @@ static void cast(struct ba_bitmap *out, const struct ba_cast *c)
     x1 = x1 < out->x + out->w ? x1 : out->x + out->w;
     y1 = y1 < out->y + out->h ? y1 : out->y + out->h;
     int n = x1 - x0;
+    bool flat = !m[2][0] && !m[2][1];
+    double px = x0 + 0.5, k = 1 / m[2][2], per = 1.0 / n;
+    double du = m[0][0] * k, dv = m[1][0] * k;
     for (int y = y0; y < y1; y++) {
-        double px = x0 + 0.5, py = y + 0.5, end = px + n;
-        double z = 1 / (m[2][0] * px + m[2][1] * py + m[2][2]);
-        double last = 1 / (m[2][0] * end + m[2][1] * py + m[2][2]);
-        double u = (m[0][0] * px + m[0][1] * py + m[0][2]) * z;
-        double v = (m[1][0] * px + m[1][1] * py + m[1][2]) * z;
-        double du = ((m[0][0] * end + m[0][1] * py + m[0][2]) * last - u) / n;
-        double dv = ((m[1][0] * end + m[1][1] * py + m[1][2]) * last - v) / n;
+        double py = y + 0.5, u = m[0][0] * px + m[0][1] * py + m[0][2];
+        double v = m[1][0] * px + m[1][1] * py + m[1][2];
+        if (flat) {
+            u *= k;
+            v *= k;
+        } else {
+            double z = m[2][0] * px + m[2][1] * py + m[2][2];
+            double one = 1 / z, last = 1 / (z + m[2][0] * n);
+            double end_u = (u + m[0][0] * n) * last, end_v = (v + m[1][0] * n) * last;
+            u *= one;
+            v *= one;
+            du = (end_u - u) * per;
+            dv = (end_v - v) * per;
+        }
         double from = 0, to = n;
-        narrow(&from, &to, u, du, t->w);
-        narrow(&from, &to, v, dv, t->h);
-        int a = floor(from), b = ceil(to);
-        if (a >= b)
+        clip_walk(&from, &to, u, du, t->w);
+        clip_walk(&from, &to, v, dv, t->h);
+        if (from >= to)
             continue;
+        int a = from, b = to + 1;
+        b = b < n ? b : n;
         a -= (x0 - out->x + a) % LANES;
-        struct walk k = {(u + a * du) * 65536, (v + a * dv) * 65536, du * 65536, dv * 65536};
+        struct walk w = {(u + a * du) * 65536, (v + a * dv) * 65536, du * 65536, dv * 65536};
         add_span(out->px + (size_t) (y - out->y) * out->stride + x0 - out->x + a,
-                 t->px, t->w, t->h, k, b - a);
+                 t->px, t->w, t->h, w, b - a);
     }
 }
 

@@ -97,10 +97,21 @@ struct ba_lod {
     bool ready;
 };
 
+struct ba_letter {
+    struct ba_stamp stamp;
+    struct ba_soft soft;
+    double scale;
+    const struct ba_stroke *stroke;
+    struct ba_lod *lod[2];
+};
+
+#define BA_MOST_CASTS 16
+
 struct ba_item {
     struct ba_shape *shape;
     struct ba_stroke *stroke;
     struct ba_lod *lod, *edge_lod[2];
+    struct ba_letter *letter[2];
     double fill[3][3], edge[3][3];
 };
 
@@ -140,7 +151,7 @@ struct ba_draw {
     struct ba_mask *mask;
     struct ba_rim *rim;
     int rim_x, rim_y;
-    bool fresh_rim;
+    bool fresh_rim, cast;
 };
 
 struct ba_clip_mask {
@@ -254,6 +265,7 @@ struct ba_desk {
     BA_VEC(struct ba_sprite) sprites;
     BA_VEC(struct ba_stroke *) stroke_jobs;
     BA_VEC(struct ba_lod *) lod_jobs;
+    BA_VEC(struct ba_letter *) letter_jobs;
 };
 
 struct ass_renderer {
@@ -272,7 +284,7 @@ struct ass_renderer {
     uint32_t frame;
     uint32_t next_id;
 
-    struct ba_map shapes, strokes, lods, shaped, masks, rims, clips, clipped, fonts_by_name, glyph_ids, programs;
+    struct ba_map shapes, strokes, lods, shaped, masks, rims, clips, clipped, fonts_by_name, glyph_ids, programs, letters;
     size_t mask_limit, mask_bytes, stamp_bytes;
     uint32_t shape_limit;
     bool stale, stale_fonts;
@@ -292,6 +304,7 @@ struct ass_renderer {
     BA_VEC(struct ba_sprite) sprites;
     BA_VEC(struct ba_stroke *) stroke_jobs;
     BA_VEC(struct ba_lod *) lod_jobs;
+    BA_VEC(struct ba_letter *) letter_jobs;
     BA_VEC(int) mask_jobs, rim_jobs;
     BA_VEC(struct ba_clip_mask *) clip_jobs;
     BA_VEC(struct ba_clipped *) cut_jobs;
@@ -299,7 +312,7 @@ struct ass_renderer {
 
     BA_VEC(ASS_Image) images[2];
     BA_VEC(struct ba_mark) marks[2];
-    bool want_scene;
+    bool want_scene, fast;
     ASS_Scene *scene;
     int cur_images;
     BA_VEC(struct ba_picture) pictures[2];
@@ -391,6 +404,12 @@ bool ba_eval_event(struct ba_eval *s, struct ba_desk *desk, ASS_Event *event,
                    const struct ba_program *prog);
 bool ba_layout_event(struct ba_eval *s);
 bool ba_repaint(struct ba_draw *w, const struct ba_look *looks);
+bool ba_letters_fit(const struct ba_item *items, const struct ba_draw *w);
+void ba_find_letters(struct ba_desk *desk, struct ba_item *items, const struct ba_draw *w);
+void ba_letter_job(void *ctx, int i, int worker);
+bool ba_cast_letters(struct ba_bitmap *out, const struct ba_draw *d, bool border);
+void ba_letter_drop(void *v);
+size_t ba_letter_size(const void *v);
 void ba_pick_lods(struct ba_desk *desk, struct ba_item *items, const struct ba_draw *w);
 void ba_fit_masks(ASS_Renderer *r);
 struct ba_pose ba_pose_of(const struct ba_eval *s);

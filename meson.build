@@ -66,7 +66,7 @@ kernels = static_library('kernels', 'src/path.c', 'src/raster.c', 'src/stamp.c',
     dependencies: deps, c_args: flags + neon)
 
 betterass = library(name,
-    'src/eval.c', 'src/font.c', 'src/index.c', 'src/layout.c', 'src/library.c', 'src/map.c', 'src/mask.c',
+    'src/eval.c', 'src/font.c', 'src/index.c', 'src/layout.c', 'src/letter.c', 'src/library.c', 'src/map.c', 'src/mask.c',
     'src/mosaic.c', 'src/num.c', 'src/outline.c', 'src/pool.c', 'src/program.c',
     'src/render.c', 'src/sheet.c', 'src/sketch.c', 'src/spare.c', 'src/sys.c', sysfont,
     'src/track.c',

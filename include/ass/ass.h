@@ -609,6 +609,7 @@ void ass_set_cache_limits(ASS_Renderer *priv, int glyph_max,
 
 void ass_set_stateless(ASS_Renderer *priv, int stateless);
 int ass_frame_history_dependent(ASS_Renderer *priv);
+void ass_set_fast(ASS_Renderer *priv, int enable);
 void ass_set_threads(ASS_Renderer *priv, int threads);
 
 typedef struct ass_picture {
