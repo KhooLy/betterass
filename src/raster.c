@@ -605,7 +605,7 @@ INLINE void widen(uint16_t *restrict d, const uint8_t *restrict s, int n)
 INLINE void narrow(uint8_t *restrict d, const uint16_t *restrict s, int n)
 {
     for (int i = 0; i < n; i++) {
-        uint16_t v = (s[i] + 32) >> 6;
+        uint16_t v = (uint16_t) (s[i] + 32) >> 6;
         d[i] = v > 255 ? 255 : v;
     }
 }
