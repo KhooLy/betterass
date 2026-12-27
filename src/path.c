@@ -38,31 +38,32 @@ bool ba_path_room(struct ba_path *p, int points, int ends)
     return true;
 }
 
-#define LANES 8
-
 KERNEL("avx2,fma", int, farthest,
        (const float *restrict x, const float *restrict y, int a, int b, float *worst),
        (x, y, a, b, worst))
 {
     float dx = x[b] - x[a], dy = y[b] - y[a], len = dx * dx + dy * dy;
     float ux = len > 0 ? dx / len : 0, uy = len > 0 ? dy / len : 0;
-    float far[LANES] = {0};
-    int at[LANES];
+    floats far = {0}, zero = {0}, one = zero + 1, px, py;
+    ints at = {0}, step;
     for (int k = 0; k < LANES; k++)
-        at[k] = -1;
+        step[k] = a + 1 + k;
+    at -= 1;
     int i = a + 1;
-    for (; i + LANES <= b; i += LANES) {
-        for (int k = 0; k < LANES; k++) {
-            float px = x[i + k] - x[a], py = y[i + k] - y[a];
-            float t = px * ux + py * uy;
-            t = t < 0 ? 0 : t;
-            t = t > 1 ? 1 : t;
-            px -= t * dx;
-            py -= t * dy;
-            float d = px * px + py * py;
-            at[k] = d > far[k] ? i + k : at[k];
-            far[k] = d > far[k] ? d : far[k];
-        }
+    for (; i + LANES <= b; i += LANES, step += LANES) {
+        memcpy(&px, x + i, sizeof(px));
+        memcpy(&py, y + i, sizeof(py));
+        px -= x[a];
+        py -= y[a];
+        floats t = px * ux + py * uy;
+        t = PICK(t < zero, zero, t);
+        t = PICK(t > one, one, t);
+        px -= t * dx;
+        py -= t * dy;
+        floats d = px * px + py * py;
+        ints more = d > far;
+        at = (step & more) | (at & ~more);
+        far = PICK(more, d, far);
     }
     int best = at[0];
     *worst = far[0];

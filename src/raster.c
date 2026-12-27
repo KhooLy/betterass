@@ -245,41 +245,66 @@ struct edges {
     int32_t hard[EDGES];
 };
 
-INLINE int32_t weigh_step(struct step *s, int i, float x0, float x1, float dy)
+#define LOAD(v, from) memcpy(&(v), from, sizeof(v))
+#define STORE(to, v) memcpy(to, &(v), sizeof(v))
+#define LESSER(a, b) PICK((a) < (b), a, b)
+#define GREATER(a, b) PICK((a) > (b), a, b)
+
+INLINE void weigh_step(struct step *s, int i, const floats *x0, const floats *x1,
+                       const floats *dy, ints *hard)
 {
-    float lo = lesser(x0, x1), hi = greater(x0, x1);
-    int32_t cell = lo;
-    float left = cell + 1 - lo, right = greater(hi - cell - 1, 0), span = hi - lo;
-    float per = 0.5f / greater(span, 1e-6f);
-    float bent = left * left * per, plain = left - span * 0.5f;
-    float first = right > 0 ? bent : plain;
-    float both = 1 - right * right * per;
-    s->x[i] = cell;
-    s->a[i] = dy * first;
-    s->b[i] = dy * (both - first);
-    s->c[i] = dy * (1 - both);
-    return right > 1;
+    floats zero = {0}, tiny = zero + 1e-6f;
+    floats lo = LESSER(*x0, *x1), hi = GREATER(*x0, *x1);
+    ints cell = __builtin_convertvector(lo, ints);
+    floats at = __builtin_convertvector(cell, floats);
+    floats left = at + 1 - lo, right = hi - at - 1, span = hi - lo;
+    right = GREATER(right, zero);
+    floats per = 0.5f / GREATER(span, tiny);
+    floats bent = left * left * per, plain = left - span * 0.5f;
+    floats first = PICK(right > 0, bent, plain);
+    floats both = 1 - right * right * per;
+    floats a = *dy * first, b = *dy * (both - first), c = *dy * (1 - both);
+    STORE(s->x + i, cell);
+    STORE(s->a + i, a);
+    STORE(s->b + i, b);
+    STORE(s->c + i, c);
+    *hard |= right > 1;
 }
 
 KERNEL("avx2", void, split_edges, (struct edges *restrict e, float w, float h, int n), (e, w, h, n))
 {
-    int32_t last = h - 1;
-    for (int i = 0; i < n; i++) {
-        float x0 = e->x0[i], y0 = e->y0[i], x1 = e->x1[i], y1 = e->y1[i];
-        float top = lesser(y0, y1), bottom = greater(y0, y1);
-        float xt = y0 < y1 ? x0 : x1, xb = y0 < y1 ? x1 : x0, dir = y0 < y1 ? 1 : -1;
-        float xmin = lesser(x0, x1), xmax = greater(x0, x1);
-        int32_t row = top;
-        float turn = lesser(bottom, row + 1), tall = greater(bottom - top, 1e-6f);
-        float xm = lesser(greater(xt + (xb - xt) * ((turn - top) / tall), xmin), xmax);
-        xm = bottom > turn ? xm : xb;
-        int32_t bad = weigh_step(&e->step[0], i, xt, xm, dir * (turn - top)) |
-                      weigh_step(&e->step[1], i, xm, xb, dir * (bottom - turn));
-        int32_t good = (xmin >= 0) & (xmax <= w) & (top >= 0) & (bottom <= h) &
-                       (bottom <= row + 2);
-        e->hard[i] = bad | !good;
-        e->step[0].y[i] = row < last ? row : last;
-        e->step[1].y[i] = row + 1 < last ? row + 1 : last;
+    floats zero = {0}, one = zero + 1, tiny = zero + 1e-6f;
+    ints last = (ints) {0} + ((int32_t) h - 1);
+    for (int i = n; i % LANES; i++)
+        e->x0[i] = e->y0[i] = e->x1[i] = e->y1[i] = 0;
+    for (int i = 0; i < n; i += LANES) {
+        floats x0, y0, x1, y1;
+        LOAD(x0, e->x0 + i);
+        LOAD(y0, e->y0 + i);
+        LOAD(x1, e->x1 + i);
+        LOAD(y1, e->y1 + i);
+        ints down = y0 < y1;
+        floats top = PICK(down, y0, y1), bottom = PICK(down, y1, y0);
+        floats xt = PICK(down, x0, x1), xb = PICK(down, x1, x0), dir = PICK(down, one, -one);
+        floats xmin = LESSER(x0, x1), xmax = GREATER(x0, x1);
+        ints row = __builtin_convertvector(top, ints), next = row + 1;
+        floats at = __builtin_convertvector(row, floats), turn = at + 1, tall = bottom - top;
+        turn = LESSER(bottom, turn);
+        tall = GREATER(tall, tiny);
+        floats xm = xt + (xb - xt) * ((turn - top) / tall);
+        xm = GREATER(xm, xmin);
+        xm = LESSER(xm, xmax);
+        xm = PICK(bottom > turn, xm, xb);
+        floats upper = dir * (turn - top), lower = dir * (bottom - turn);
+        ints hard = ~((xmin >= 0) & (xmax <= w) & (top >= 0) & (bottom <= h) &
+                      (bottom <= at + 2));
+        weigh_step(&e->step[0], i, &xt, &xm, &upper, &hard);
+        weigh_step(&e->step[1], i, &xm, &xb, &lower, &hard);
+        row = (ints) PICK(row < last, row, last);
+        next = (ints) PICK(next < last, next, last);
+        STORE(e->hard + i, hard);
+        STORE(e->step[0].y + i, row);
+        STORE(e->step[1].y + i, next);
     }
 }
 
@@ -379,31 +404,28 @@ static void add_path(struct band *band, const struct ba_path *p, float dx, float
     }
 }
 
-#define LANES 8
-
 KERNEL("avx2", void, extent, (const float *v, int n, float *low, float *high), (v, n, low, high))
 {
-    float lo[LANES], hi[LANES];
+    floats lo, hi, at;
     for (int k = 0; k < LANES; k++) {
         lo[k] = 1e9f;
         hi[k] = -1e9f;
     }
     int i = 0;
     for (; i + LANES <= n; i += LANES) {
-        for (int k = 0; k < LANES; k++) {
-            lo[k] = lesser(v[i + k], lo[k]);
-            hi[k] = greater(v[i + k], hi[k]);
-        }
-    }
-    for (int k = 0; i < n; i++, k++) {
-        lo[k] = lesser(v[i], lo[k]);
-        hi[k] = greater(v[i], hi[k]);
+        LOAD(at, v + i);
+        lo = LESSER(at, lo);
+        hi = GREATER(at, hi);
     }
     *low = lo[0];
     *high = hi[0];
     for (int k = 1; k < LANES; k++) {
         *low = lesser(*low, lo[k]);
         *high = greater(*high, hi[k]);
+    }
+    for (; i < n; i++) {
+        *low = lesser(v[i], *low);
+        *high = greater(v[i], *high);
     }
 }
 
