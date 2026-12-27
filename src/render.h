@@ -104,11 +104,17 @@ struct ba_item {
     double fill[3][3], edge[3][3];
 };
 
+struct ba_area {
+    struct ba_rect need, have;
+    uint32_t asked;
+};
+
 struct ba_mask {
     struct ba_bitmap fill, border, shadow;
     struct ba_sketch *sketch;
     uint32_t id;
     bool ready, shadow_is_border, shadow_is_fill;
+    struct ba_area area;
     int shadow_dx, shadow_dy;
 };
 
@@ -130,7 +136,7 @@ struct ba_draw {
     int look, want;
     bool reset;
     int x, y;
-    struct ba_rect crop;
+    struct ba_rect crop, box;
     struct ba_mask *mask;
     struct ba_rim *rim;
     int rim_x, rim_y;
@@ -384,6 +390,8 @@ bool ba_eval_event(struct ba_eval *s, struct ba_desk *desk, ASS_Event *event,
                    const struct ba_program *prog);
 bool ba_layout_event(struct ba_eval *s);
 bool ba_repaint(struct ba_draw *w, const struct ba_look *looks);
+void ba_pick_lods(struct ba_desk *desk, struct ba_item *items, const struct ba_draw *w);
+void ba_fit_masks(ASS_Renderer *r);
 struct ba_pose ba_pose_of(const struct ba_eval *s);
 
 struct ba_shape *ba_drawing_shape(struct ba_desk *desk, const char *text, int len);

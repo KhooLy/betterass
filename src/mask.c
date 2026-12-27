@@ -268,12 +268,32 @@ static struct ba_path *clean_path(struct ba_scratch *s)
     return &s->path;
 }
 
+static void add_seen(struct ba_path *out, const struct ba_lod *l, const double m[3][3],
+                     const struct ba_draw *d)
+{
+    const struct ba_rect *c = &d->crop;
+    if (l && l->ready && c->x0 != -(1 << 20) && !m[2][0] && !m[2][1]) {
+        double at[3][3];
+        shift(at, m, d->x, d->y);
+        const float *b = l->box;
+        double k = 1 / at[2][2], mx = (b[0] + b[2]) / 2, my = (b[1] + b[3]) / 2;
+        double w = b[2] - mx, h = b[3] - my;
+        double x = (at[0][0] * mx + at[0][1] * my + at[0][2]) * k;
+        double y = (at[1][0] * mx + at[1][1] * my + at[1][2]) * k;
+        double rx = (fabs(at[0][0]) * w + fabs(at[0][1]) * h) * k + 1;
+        double ry = (fabs(at[1][0]) * w + fabs(at[1][1]) * h) * k + 1;
+        if (x + rx < c->x0 || x - rx > c->x1 || y + ry < c->y0 || y - ry > c->y1)
+            return;
+    }
+    add_lod(out, l, m, d->x, d->y);
+}
+
 static void fill_path(struct ba_scratch *s, const struct ba_draw *d)
 {
     struct ba_path *path = clean_path(s);
     for (int i = 0; i < d->n; i++) {
         const struct ba_item *it = &d->items[i];
-        add_lod(path, it->lod, it->fill, d->x, d->y);
+        add_seen(path, it->lod, it->fill, d);
     }
 }
 
@@ -295,9 +315,9 @@ static void border_path(struct ba_scratch *s, const struct ba_draw *d, int side)
     for (int i = 0; i < d->n; i++) {
         const struct ba_item *it = &d->items[i];
         if (it->stroke && it->stroke->ready)
-            add_lod(path, it->edge_lod[side], it->edge, d->x, d->y);
+            add_seen(path, it->edge_lod[side], it->edge, d);
         else if (!side)
-            add_lod(path, it->lod, it->fill, d->x, d->y);
+            add_seen(path, it->lod, it->fill, d);
     }
 }
 
@@ -524,6 +544,98 @@ static void sketch_mask(struct ba_scratch *s, const struct ba_draw *d, struct ba
     }
 }
 
+static const struct ba_rect everything = {-(1 << 20), -(1 << 20), 1 << 20, 1 << 20};
+
+static struct ba_rect pad(struct ba_rect a, int x0, int y0, int x1, int y1)
+{
+    return (struct ba_rect) {a.x0 - x0, a.y0 - y0, a.x1 + x1, a.y1 + y1};
+}
+
+static struct ba_rect seen_box(const ASS_Renderer *r, const struct ba_sprite *sp,
+                               const struct ba_draw *d)
+{
+    if (r->want_scene || sp->collides || sp->clip_inverse)
+        return everything;
+    struct ba_rect c = sp->clip;
+    c = pad(c, d->x, d->y, -d->x, -d->y);
+    if (d->filter.flags & MASK_SHADOW) {
+        double x = d->filter.shadow_x / 8.0, y = d->filter.shadow_y / 8.0;
+        c = pad(c, ceil(fmax(x, 0)) + 1, ceil(fmax(y, 0)) + 1,
+                ceil(fmax(-x, 0)) + 1, ceil(fmax(-y, 0)) + 1);
+    }
+    return covers(&c, &d->box) ? everything : meet(c, d->box);
+}
+
+static void ask(ASS_Renderer *r, struct ba_area *a, struct ba_rect need)
+{
+    if (need.x0 >= need.x1 || need.y0 >= need.y1)
+        need = (struct ba_rect) {0};
+    a->need = a->asked == r->frame ? join_rects(a->need, need) : need;
+    a->asked = r->frame;
+}
+
+static bool grow(struct ba_area *a, bool fresh)
+{
+    if (!fresh && covers(&a->have, &a->need))
+        return false;
+    a->have = fresh ? a->need : everything;
+    return true;
+}
+
+void ba_fit_masks(ASS_Renderer *r)
+{
+    for (int i = 0; i < r->sprites.n; i++) {
+        const struct ba_sprite *sp = &r->sprites.v[i];
+        for (int k = 0; k < sp->n; k++) {
+            const struct ba_draw *d = &r->draws.v[sp->first + k];
+            if (d->mask)
+                ask(r, &d->mask->area, seen_box(r, sp, d));
+        }
+    }
+    for (int i = 0; i < r->mask_jobs.n; i++)
+        grow(&r->draws.v[r->mask_jobs.v[i]].mask->area, true);
+    for (int i = 0; i < r->draws.n; i++) {
+        const struct ba_draw *d = &r->draws.v[i];
+        if (!d->mask || !d->n || !grow(&d->mask->area, false))
+            continue;
+        int *job = ba_push(&r->mask_jobs);
+        if (!job)
+            return;
+        *job = i;
+        d->mask->id = ba_new_id(r);
+        r->forget = true;
+        ba_pick_lods(&r->desks[0], (struct ba_item *) d->items, d);
+    }
+}
+
+static struct ba_draw cropped(const struct ba_draw *d, const struct ba_area *a, bool soft)
+{
+    struct ba_draw w = *d;
+    if (a->have.x0 == everything.x0)
+        return w;
+    int x = 1, y = 1;
+    if (soft) {
+        x = ceil(3 * sqrt(variance(d->filter.blur_x))) + d->filter.be + 2;
+        y = ceil(3 * sqrt(variance(d->filter.blur_y))) + d->filter.be + 2;
+    }
+    w.crop = meet(d->crop, pad(a->have, x, y, x, y));
+    return w;
+}
+
+static bool copy_part(struct ba_bitmap *dst, const struct ba_bitmap *src, struct ba_rect at)
+{
+    at = meet(at, (struct ba_rect) {src->x, src->y, src->x + src->w, src->y + src->h});
+    if (!src->px || at.x0 >= at.x1 || at.y0 >= at.y1)
+        return true;
+    if (!ba_bitmap_alloc(dst, at.x0, at.y0, at.x1 - at.x0, at.y1 - at.y0))
+        return false;
+    for (int y = 0; y < dst->h; y++) {
+        memcpy(dst->px + (size_t) y * dst->stride,
+               src->px + (size_t) (y + at.y0 - src->y) * src->stride + at.x0 - src->x, dst->w);
+    }
+    return true;
+}
+
 static void rim_job(void *ctx, int i, int worker)
 {
     ASS_Renderer *r = ctx;
@@ -549,26 +661,28 @@ static void mask_job(void *ctx, int i, int worker)
     }
     struct plan p = plan_mask(d);
     const struct ba_soft soft = ba_soft(p.vx, p.vy, d->filter.be), sharp = {0};
+    const struct ba_draw fill = cropped(d, &m->area, p.soft_fill), edge = cropped(d, &m->area, true);
 
     if (p.fill) {
         struct ba_soft left = p.soft_fill ? soft : sharp;
-        if (!stamp_fill(s, d, &m->fill, &left)) {
-            fill_path(s, d);
-            ba_raster_soft(s, &m->fill, d->crop, &left);
+        if (!stamp_fill(s, &fill, &m->fill, &left)) {
+            fill_path(s, &fill);
+            ba_raster_soft(s, &m->fill, fill.crop, &left);
         }
         ba_bitmap_blur(s, &m->fill, &left);
     }
     if (p.see_edge || (p.edge && p.see_shadow)) {
         struct ba_soft left = soft;
         if (d->rim) {
-            copy(&m->border, &d->rim->b);
+            int x = d->x - d->rim_x, y = d->y - d->rim_y;
+            copy_part(&m->border, &d->rim->b, pad(m->area.have, -x, -y, x, y));
             m->border.x += d->rim_x - d->x;
             m->border.y += d->rim_y - d->y;
         } else if (p.box) {
             box_path(s, d);
-            ba_raster_soft(s, &m->border, d->crop, &left);
+            ba_raster_soft(s, &m->border, edge.crop, &left);
         } else {
-            raster_border(s, d, &m->border, &left);
+            raster_border(s, &edge, &m->border, &left);
         }
         if (!d->rim)
             ba_bitmap_blur(s, &m->border, &left);
@@ -637,9 +751,22 @@ void ba_run_shape_jobs(ASS_Renderer *r)
     r->stroke_jobs.n = r->lod_jobs.n = 0;
 }
 
+static void clear_grown(ASS_Renderer *r)
+{
+    for (int i = 0; i < r->mask_jobs.n; i++) {
+        struct ba_mask *m = r->draws.v[r->mask_jobs.v[i]].mask;
+        if (!m->ready)
+            continue;
+        r->mask_bytes -= mask_size(m);
+        drop_mask(m);
+        *m = (struct ba_mask) {.id = m->id, .area = m->area};
+    }
+}
+
 void ba_run_jobs(ASS_Renderer *r)
 {
     ba_run_shape_jobs(r);
+    clear_grown(r);
     ba_pool_run(r->pool, rim_job, r, r->rim_jobs.n);
     for (int i = 0; i < r->rim_jobs.n; i++)
         r->mask_bytes += rim_size(r->draws.v[r->rim_jobs.v[i]].rim);

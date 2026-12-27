@@ -30,6 +30,22 @@ struct ba_rect {
     int32_t x0, y0, x1, y1;
 };
 
+static inline struct ba_rect meet(struct ba_rect a, struct ba_rect b)
+{
+    struct ba_rect o = {
+        .x0 = a.x0 > b.x0 ? a.x0 : b.x0, .y0 = a.y0 > b.y0 ? a.y0 : b.y0,
+        .x1 = a.x1 < b.x1 ? a.x1 : b.x1, .y1 = a.y1 < b.y1 ? a.y1 : b.y1,
+    };
+    if (o.y0 >= o.y1)
+        o.x1 = o.x0;
+    return o;
+}
+
+static inline bool covers(const struct ba_rect *a, const struct ba_rect *b)
+{
+    return a->x0 <= b->x0 && a->y0 <= b->y0 && a->x1 >= b->x1 && a->y1 >= b->y1;
+}
+
 struct ba_outline {
     struct ba_vec *pts;
     uint8_t *segs;

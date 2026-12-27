@@ -461,6 +461,7 @@ static void lay_out_frame(ASS_Renderer *r)
     ba_pool_run(r->pool, draw_batch, r, (r->pending.n + BATCH - 1) / BATCH);
     for (int i = 0; i < r->pending.n; i++)
         gather_sprite(r, &r->pending.v[i]);
+    ba_fit_masks(r);
     gather_jobs(r);
 }
 
@@ -635,17 +636,6 @@ static void emit_split(ASS_Renderer *r, const struct ba_sprite *sp, const struct
     emit(r, sp, b, right, c[1], type, ox, oy);
 }
 
-static struct ba_rect meet(struct ba_rect a, struct ba_rect b)
-{
-    struct ba_rect o = {
-        .x0 = a.x0 > b.x0 ? a.x0 : b.x0, .y0 = a.y0 > b.y0 ? a.y0 : b.y0,
-        .x1 = a.x1 < b.x1 ? a.x1 : b.x1, .y1 = a.y1 < b.y1 ? a.y1 : b.y1,
-    };
-    if (o.y0 >= o.y1)
-        o.x1 = o.x0;
-    return o;
-}
-
 static void draw_bitmap(ASS_Renderer *r, const struct ba_sprite *sp, const struct ba_bitmap *b,
                         int dx, int dy, const uint32_t c[2], int brk, int type)
 {
@@ -721,11 +711,6 @@ static struct ba_clipped *clip_surface(ASS_Renderer *r, const struct ba_sprite *
 {
     return ba_clip_bitmap(r, s->b, (uint64_t) d->mask->id << 2 | s->id, sp->vclip,
                           s->dx, s->dy, sp->vclip_inverse);
-}
-
-static bool covers(const struct ba_rect *a, const struct ba_rect *b)
-{
-    return a->x0 <= b->x0 && a->y0 <= b->y0 && a->x1 >= b->x1 && a->y1 >= b->y1;
 }
 
 static void need_clip(ASS_Renderer *r, struct ba_clip_mask *m, const struct surface *s)

@@ -1248,7 +1248,7 @@ struct drawer {
     struct ba_draw *cur;
     struct bounds box;
     struct ba_dvec nudge, drift;
-    double sigma, steps, rim_steps;
+    double steps, rim_steps;
     int want;
     double left;
     int32_t timing;
@@ -1369,6 +1369,10 @@ static bool fit_crop(struct drawer *d)
     if (!d->sp->collides &&
         (b.y0 - pad_y + lesser(sy, 0) >= see.y1 || b.y1 + pad_y + greater(sy, 0) <= see.y0))
         return false;
+    w->box = (struct ba_rect) {
+        floor(b.x0 - pad_x + lesser(sx, 0)) - w->x - 1, floor(b.y0 - pad_y + lesser(sy, 0)) - w->y - 1,
+        ceil(b.x1 + pad_x + greater(sx, 0)) - w->x + 1, ceil(b.y1 + pad_y + greater(sy, 0)) - w->y + 1,
+    };
     w->crop = (struct ba_rect) {-(1 << 20), -(1 << 20), 1 << 20, 1 << 20};
     struct bounds on = {
         -pad_x - greater(sx, 0), -pad_y - greater(sy, 0),
@@ -1386,14 +1390,20 @@ static bool fit_crop(struct drawer *d)
     return true;
 }
 
-static void pick_lods(struct ba_desk *desk, const struct ba_draw *w, double sigma)
+static double finest_sigma(const struct ba_filter *f)
 {
+    return blur_sigma(f->blur_x < f->blur_y ? f->blur_x : f->blur_y);
+}
+
+void ba_pick_lods(struct ba_desk *desk, struct ba_item *items, const struct ba_draw *w)
+{
+    double sigma = finest_sigma(&w->filter);
     bool sharp = (w->filter.flags & (MASK_BORDER | MASK_BOX)) == MASK_BORDER;
     for (int i = 0; i < w->n; i++) {
-        struct ba_item *it = &desk->items.v[w->first + i];
+        struct ba_item *it = &items[i];
         double scale = pixel_scale(it->fill, it->shape->box, sharp ? 0 : sigma);
         it->lod = ba_find_lod(desk, it->shape->id, 0, &it->shape->o, scale);
-        if (!it->stroke)
+        if (!it->stroke || (w->rim && !w->fresh_rim))
             continue;
         scale = pixel_scale(it->fill, it->shape->box, sigma);
         scale /= lesser(it->stroke->sx, it->stroke->sy);
@@ -1422,7 +1432,7 @@ static void finish_draw(struct drawer *d)
     if (!w)
         return;
     if (desk->ahead)
-        pick_lods(desk, w, d->sigma);
+        ba_pick_lods(desk, desk->items.v + w->first, w);
     if (!w->n || desk->ahead || !fit_crop(d)) {
         desk->items.n = w->first;
         desk->draws.n--;
@@ -1441,12 +1451,12 @@ static void finish_draw(struct drawer *d)
     bool fresh;
     w->mask = ba_map_get(&r->masks, desk->key.v, desk->key.n, r->frame, &fresh);
     if (fresh) {
-        pick_lods(desk, w, d->sigma);
         w->mask->id = ba_new_id(r);
         w->fresh = true;
         ba_map_publish(&r->masks, w->mask);
         if (whole && desk->rim_key.n && (d->want & 6) && !r->want_scene)
             find_rim(r, desk, w);
+        ba_pick_lods(desk, desk->items.v + w->first, w);
     }
 }
 
@@ -1504,9 +1514,7 @@ static bool start_draw(struct drawer *d, const struct ba_cell *c)
     d->left = 1e9;
     d->timing = c->timing;
     int flags = d->cur->filter.flags;
-    const struct ba_filter *f = &d->cur->filter;
-    d->sigma = blur_sigma(f->blur_x < f->blur_y ? f->blur_x : f->blur_y);
-    double steps = soft_steps(d->sigma);
+    double steps = soft_steps(finest_sigma(&d->cur->filter));
     bool sharp = (flags & MASK_BORDER) && !(flags & MASK_BOX);
     d->steps = sharp ? 8 : steps;
     d->rim_steps = sharp ? steps : d->steps;
