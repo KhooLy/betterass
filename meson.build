@@ -59,13 +59,19 @@ name = get_option('libass-name') ? 'ass' : 'betterass'
 map = meson.current_source_dir() / 'src/exports.map'
 link_args = cc.get_supported_link_arguments('-Wl,--version-script=' + map)
 
+all_inc = [inc, include_directories('src')]
+neon = host_machine.cpu_family() == 'arm' ? ['-funsafe-math-optimizations'] : []
+kernels = static_library('kernels', 'src/path.c', 'src/raster.c', include_directories: all_inc,
+    dependencies: deps, c_args: flags + neon)
+
 betterass = library(name,
     'src/eval.c', 'src/font.c', 'src/index.c', 'src/layout.c', 'src/library.c', 'src/map.c', 'src/mask.c',
-    'src/mosaic.c', 'src/num.c', 'src/outline.c', 'src/path.c', 'src/pool.c', 'src/program.c',
-    'src/raster.c', 'src/render.c', 'src/sheet.c', 'src/sketch.c', 'src/spare.c', 'src/sys.c', sysfont,
+    'src/mosaic.c', 'src/num.c', 'src/outline.c', 'src/pool.c', 'src/program.c',
+    'src/render.c', 'src/sheet.c', 'src/sketch.c', 'src/spare.c', 'src/sys.c', sysfont,
     'src/track.c',
     gpu_src,
-    include_directories: [inc, include_directories('src')],
+    include_directories: all_inc,
+    link_whole: kernels,
     dependencies: deps, c_args: flags, link_args: link_args, link_depends: 'src/exports.map',
     version: name == 'ass' ? '9.4.1' : '0.1.0', soversion: name == 'ass' ? '9' : '0',
     install: true)
