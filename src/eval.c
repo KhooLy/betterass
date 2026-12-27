@@ -212,7 +212,8 @@ static double anim_power(struct ba_eval *s, int anim)
     if (t >= t2)
         return 1;
     ba_unsteady(s);
-    return pow((double) (int32_t) ((uint32_t) t - t1) / (int32_t) ((uint32_t) t2 - t1), a->accel);
+    double at = (double) (int32_t) ((uint32_t) t - t1) / (int32_t) ((uint32_t) t2 - t1);
+    return a->accel == 1 ? at : pow(at, a->accel);
 }
 
 static uint32_t swap(uint32_t v)
