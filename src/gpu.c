@@ -20,7 +20,7 @@
 #define INPUT_SETS 8
 
 enum { CLEAR, EDGES, SUM, ACROSS, DOWN, PAINT, CLIP, STAGES };
-enum { CELLS, SEGS, LAYERS, PARTS, WORK, WEIGHTS, BUFFERS };
+enum { CELLS, POINTS, LAYERS, PARTS, WORK, WEIGHTS, BUFFERS };
 
 struct layer {
     uint32_t cells[2], small, wide;
@@ -39,6 +39,11 @@ struct part {
 
 struct work {
     uint32_t v[4];
+};
+
+struct run {
+    const struct ba_point *v;
+    int n;
 };
 
 struct slot {
@@ -70,7 +75,8 @@ struct ass_gpu {
     bool blank;
 
     VEC(const struct ba_sketch *) fresh;
-    VEC(struct ba_seg) segs;
+    VEC(struct run) runs;
+    int n_points;
     VEC(struct layer) layers;
     VEC(struct part) parts;
     VEC(struct work) lists[STAGES];
@@ -156,7 +162,7 @@ void ass_gpu_destroy(ASS_GPU *g)
     }
     pl_tex_destroy(g->gpu, &g->atlas);
     void *lists[] = {
-        g->slots, g->shelves.v, g->fresh.v, g->segs.v, g->layers.v, g->parts.v, g->work.v,
+        g->slots, g->shelves.v, g->fresh.v, g->runs.v, g->layers.v, g->parts.v, g->work.v,
         g->weights.v,
     };
     for (size_t i = 0; i < sizeof(lists) / sizeof(lists[0]); i++)
@@ -337,15 +343,16 @@ static int add_kernel(ASS_GPU *g, double var, int soften, int32_t *reach)
 static void add_edges(ASS_GPU *g, const struct ba_layer *l, int index, int side)
 {
     int n = l->n[side];
-    if (!n)
+    if (n < 2)
         return;
-    if (!reserve(&g->segs, g->segs.n + n, sizeof(*g->segs.v))) {
+    struct run *run = PUSH(&g->runs);
+    if (!run) {
         g->broken = true;
         return;
     }
-    memcpy(g->segs.v + g->segs.n, l->segs[side], n * sizeof(*g->segs.v));
-    add_work(g, EDGES, index, (n + EDGE_GROUP - 1) / EDGE_GROUP, g->segs.n, n << 1 | side);
-    g->segs.n += n;
+    *run = (struct run) {l->pts[side], n};
+    add_work(g, EDGES, index, (n + EDGE_GROUP - 2) / EDGE_GROUP, g->n_points, (n - 1) << 1 | side);
+    g->n_points += n;
 }
 
 static int steps(int size, int step)
@@ -464,6 +471,7 @@ static bool fit_buffer(ASS_GPU *g, int which, size_t size)
     pl_buf_destroy(g->gpu, buf);
     *buf = pl_buf_create(g->gpu, &(struct pl_buf_params) {
         .size = cap, .storable = true, .host_writable = which != CELLS,
+        .host_mapped = which != CELLS && cap <= g->gpu->limits.max_mapped_size,
         .memory_type = PL_BUF_MEM_DEVICE,
     });
     return *buf;
@@ -499,12 +507,34 @@ ASS_GPU *ass_gpu_create(pl_gpu gpu)
     return g;
 }
 
+static void write_input(ASS_GPU *g, int which, size_t at, const void *data, size_t size)
+{
+    pl_buf buf = g->bufs[which];
+    if (buf->data)
+        memcpy(buf->data + at, data, size);
+    else
+        pl_buf_write(g->gpu, buf, at, data, size);
+}
+
 static bool send(ASS_GPU *g, int which, const void *data, size_t size)
 {
     if (!fit_buffer(g, which, size ? size : 16))
         return false;
     if (size)
-        pl_buf_write(g->gpu, g->bufs[which], 0, data, size);
+        write_input(g, which, 0, data, size);
+    return true;
+}
+
+static bool send_points(ASS_GPU *g)
+{
+    if (!fit_buffer(g, POINTS, (g->n_points ? g->n_points : 1) * sizeof(struct ba_point)))
+        return false;
+    size_t at = 0;
+    for (int i = 0; i < g->runs.n; i++) {
+        size_t size = g->runs.v[i].n * sizeof(struct ba_point);
+        write_input(g, POINTS, at, g->runs.v[i].v, size);
+        at += size;
+    }
     return true;
 }
 
@@ -534,6 +564,8 @@ static void next_inputs(ASS_GPU *g)
         if (!g->bufs[WORK] || !pl_buf_poll(g->gpu, g->bufs[WORK], 0))
             return;
     }
+    while (pl_buf_poll(g->gpu, g->bufs[WORK], UINT64_MAX))
+        continue;
 }
 
 static bool flush(ASS_GPU *g)
@@ -570,7 +602,7 @@ static bool flush(ASS_GPU *g)
     }
     next_inputs(g);
     ok = ok && fit_buffer(g, CELLS, (total ? total : 1) * 4) &&
-         send(g, SEGS, g->segs.v, g->segs.n * sizeof(*g->segs.v)) &&
+         send_points(g) &&
          send(g, LAYERS, g->layers.v, g->layers.n * sizeof(*g->layers.v)) &&
          send(g, PARTS, g->parts.v, g->parts.n * sizeof(*g->parts.v)) &&
          send(g, WORK, g->work.v, g->work.n * sizeof(*g->work.v)) &&
@@ -579,7 +611,7 @@ static bool flush(ASS_GPU *g)
         run_stage(g, i, g->groups[i]);
     for (int i = 0; i < STAGES; i++)
         g->lists[i].n = g->groups[i] = 0;
-    g->segs.n = g->layers.n = g->parts.n = g->weights.n = 0;
+    g->n_points = g->runs.n = g->layers.n = g->parts.n = g->weights.n = 0;
     g->n_edge_cells = g->n_cells = 0;
     return ok;
 }

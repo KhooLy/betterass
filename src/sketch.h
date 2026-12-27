@@ -6,12 +6,14 @@
 
 enum { SKETCH_FILL, SKETCH_BORDER, SKETCH_SHADOW, SKETCH_PARTS };
 
-struct ba_seg {
-    float x0, y0, x1, y1;
+#define SKETCH_BREAK 1e9f
+
+struct ba_point {
+    float x, y;
 };
 
 struct ba_layer {
-    struct ba_seg *segs[2];
+    struct ba_point *pts[2];
     int n[2];
     int w, h;
     int pad_x, pad_y, step_x, step_y, soften;

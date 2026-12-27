@@ -31,7 +31,7 @@ void ba_sketch_unref(struct ba_sketch *s)
     if (!s || __atomic_sub_fetch(&s->refs, 1, __ATOMIC_ACQ_REL))
         return;
     for (int i = 0; i < 4; i++)
-        free(s->layers[i / 2].segs[i % 2]);
+        free(s->layers[i / 2].pts[i % 2]);
     ba_sketch_unref(s->src);
     ba_sketch_unref(s->clip);
     free(s);
@@ -57,8 +57,8 @@ bool ba_sketch_path(struct ba_sketch *s, int layer, int side, const struct ba_pa
                     const struct ba_rect *box)
 {
     struct ba_layer *l = &s->layers[layer];
-    struct ba_seg *segs = malloc((p->n + 1) * sizeof(*segs));
-    if (!segs)
+    struct ba_point *pts = malloc((3 * (size_t) p->n + 1) * sizeof(*pts));
+    if (!pts)
         return false;
     l->w = box->x1 - box->x0;
     l->h = box->y1 - box->y0;
@@ -67,19 +67,27 @@ bool ba_sketch_path(struct ba_sketch *s, int layer, int side, const struct ba_pa
         int end = p->end[c];
         if (i == end)
             continue;
-        float x0 = p->x[end - 1] - box->x0, y0 = p->y[end - 1] - box->y0;
+        bool joined = false;
+        struct ba_point a = {p->x[end - 1] - box->x0, p->y[end - 1] - box->y0};
         for (; i < end; i++) {
-            float x1 = p->x[i] - box->x0, y1 = p->y[i] - box->y0;
-            if (y0 != y1 && (y0 > 0 || y1 > 0) && (y0 < l->h || y1 < l->h) &&
-                (x0 < l->w || x1 < l->w))
-                segs[n++] = (struct ba_seg) {x0, y0, x1, y1};
-            x0 = x1;
-            y0 = y1;
+            struct ba_point b = {p->x[i] - box->x0, p->y[i] - box->y0};
+            bool seen = (a.y > 0 || b.y > 0) && (a.y < l->h || b.y < l->h) &&
+                        (a.x < l->w || b.x < l->w);
+            if (seen && !joined) {
+                if (n)
+                    pts[n++] = (struct ba_point) {SKETCH_BREAK, 0};
+                pts[n++] = a;
+            }
+            if (seen)
+                pts[n++] = b;
+            joined = seen;
+            a = b;
         }
     }
-    l->segs[side] = segs;
+    struct ba_point *fit = realloc(pts, (n + 1) * sizeof(*pts));
+    l->pts[side] = fit ? fit : pts;
     l->n[side] = n;
-    s->size += (p->n + 1) * sizeof(*segs);
+    s->size += (n + 1) * sizeof(*pts);
     return true;
 }
 
