@@ -43,7 +43,7 @@ void ba_map_init(struct ba_map *map, size_t value_size, void (*drop)(void *value
 bool ba_map_grow(struct ba_map *map)
 {
     uint32_t cap = map->cap ? map->cap : MIN_SLOTS;
-    while (cap < map->n)
+    while (cap < 2 * map->n)
         cap *= 2;
     if (cap == map->cap)
         return true;
