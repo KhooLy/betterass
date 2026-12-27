@@ -22,8 +22,9 @@
 #define ROW_LIMIT 1024
 #define INPUT_SETS 8
 
-enum { CLEAR, EDGES, SUM, ACROSS, DOWN, PAINT, CLIP, LIFT, DROP, STAGES };
-enum { CELLS, POINTS, LAYERS, PARTS, WORK, WEIGHTS, BUFFERS, ATLAS = BUFFERS, BINDS };
+enum { CLEAR, EDGES, SUM, ACROSS, DOWN, INK, PAINT, CAST, CLIP, LIFT, DROP, STAGES };
+enum { CELLS, POINTS, LAYERS, PARTS, WORK, WEIGHTS, PRINTS, BUFFERS, ATLAS = BUFFERS, LETTERS, BINDS };
+enum { MASK_SHEET, LETTER_SHEET, SHEETS };
 
 struct layer {
     uint32_t cells[2], small, wide;
@@ -44,6 +45,10 @@ struct work {
     uint32_t v[4];
 };
 
+struct print {
+    float m[3][4], at[4];
+};
+
 struct run {
     const struct ba_point *v;
     int n;
@@ -60,6 +65,15 @@ struct shelf {
 
 #define VEC(type) struct { type *v; int n, cap; }
 
+struct sheet {
+    pl_tex tex;
+    struct slot *slots;
+    int n_slots, cap_slots;
+    VEC(struct shelf) shelves;
+    int bottom, resets;
+    VEC(const struct ba_sketch *) fresh;
+};
+
 struct ass_gpu {
     pl_gpu gpu;
     pl_fmt fmt;
@@ -69,20 +83,15 @@ struct ass_gpu {
     pl_buf inputs[INPUT_SETS][BUFFERS];
     pl_buf *bufs;
     int set;
-    pl_tex atlas;
+    struct sheet sheets[SHEETS], *full;
     int atlas_start, atlas_max;
-
-    struct slot *slots;
-    int n_slots, cap_slots;
-    VEC(struct shelf) shelves;
-    int bottom;
     bool blank;
 
-    VEC(const struct ba_sketch *) fresh;
     VEC(struct run) runs;
     int n_points;
     VEC(struct layer) layers;
     VEC(struct part) parts;
+    VEC(struct print) prints;
     VEC(struct work) lists[STAGES];
     int groups[STAGES];
     VEC(struct work) work;
@@ -120,8 +129,15 @@ static const struct {
         blur_glsl, "#define ACROSS\n", USES(CELLS) | USES(LAYERS) | USES(WORK) | USES(WEIGHTS),
     },
     [DOWN] = {blur_glsl, "", USES(CELLS) | USES(LAYERS) | USES(WORK) | USES(WEIGHTS)},
+    [INK] = {
+        paint_glsl, "", USES(CELLS) | USES(LAYERS) | USES(PARTS) | USES(WORK) | USES(ATLAS),
+    },
     [PAINT] = {
         paint_glsl, "", USES(CELLS) | USES(LAYERS) | USES(PARTS) | USES(WORK) | USES(ATLAS),
+    },
+    [CAST] = {
+        paint_glsl, "#define CAST\n",
+        USES(PARTS) | USES(WORK) | USES(PRINTS) | USES(ATLAS) | USES(LETTERS),
     },
     [CLIP] = {paint_glsl, "#define CLIP\n", USES(PARTS) | USES(WORK) | USES(ATLAS)},
     [LIFT] = {
@@ -143,7 +159,9 @@ static const struct {
     [PARTS] = {"Parts", "readonly buffer Parts { Part parts[]; }"},
     [WORK] = {"Work", "readonly buffer Work { uvec4 work[]; }"},
     [WEIGHTS] = {"Weights", "readonly buffer Weights { float weights[]; }"},
+    [PRINTS] = {"Prints", "readonly buffer Prints { Print prints[]; }"},
     [ATLAS] = {"atlas", "uniform image2D atlas"},
+    [LETTERS] = {"letters", "uniform sampler2D letters"},
 };
 
 static pl_pass make_pass(pl_gpu gpu, pl_fmt fmt, int stage)
@@ -152,7 +170,8 @@ static pl_pass make_pass(pl_gpu gpu, pl_fmt fmt, int stage)
     int len = snprintf(head, sizeof(head), "#version %d%s\n%s#define STAGE %d\n%s%s",
                        gpu->glsl.version, gpu->glsl.gles ? " es" : "",
                        gpu->glsl.gles ? "precision highp float;\nprecision highp int;\n"
-                                        "precision highp image2D;\n" : "",
+                                        "precision highp image2D;\n"
+                                        "precision highp sampler2D;\n" : "",
                        stage, stages[stage].uses & USES(LAYERS) ? "#define HAS_LAYERS\n" : "",
                        stages[stage].define);
     char decls[1024];
@@ -161,7 +180,8 @@ static pl_pass make_pass(pl_gpu gpu, pl_fmt fmt, int stage)
     for (int i = 0; i < BINDS; i++) {
         if (!(stages[stage].uses & USES(i)))
             continue;
-        enum pl_desc_type type = i < BUFFERS ? PL_DESC_BUF_STORAGE : PL_DESC_STORAGE_IMG;
+        enum pl_desc_type type = i < BUFFERS ? PL_DESC_BUF_STORAGE :
+                                 i == ATLAS ? PL_DESC_STORAGE_IMG : PL_DESC_SAMPLED_TEX;
         int binding = used[pl_desc_namespace(gpu, type)]++;
         descs[n++] = (struct pl_desc) {
             .name = binds[i].name, .type = type, .binding = binding,
@@ -169,6 +189,11 @@ static pl_pass make_pass(pl_gpu gpu, pl_fmt fmt, int stage)
                       i == ATLAS && stage != LIFT ? PL_DESC_ACCESS_WRITEONLY :
                       PL_DESC_ACCESS_READONLY,
         };
+        if (i == LETTERS) {
+            at += snprintf(decls + at, sizeof(decls) - at, "layout(binding=%d) %s;\n",
+                           binding, binds[i].decl);
+            continue;
+        }
         const char *access = i != ATLAS || stage == CLIP ? "" :
                              stage == LIFT ? "readonly " : "writeonly ";
         at += snprintf(decls + at, sizeof(decls) - at, "layout(%s, binding=%d) %s%s;\n",
@@ -205,115 +230,137 @@ void ass_gpu_destroy(ASS_GPU *g)
         for (int j = 0; j < BUFFERS; j++)
             pl_buf_destroy(g->gpu, &g->inputs[i][j]);
     }
-    pl_tex_destroy(g->gpu, &g->atlas);
+    for (int i = 0; i < SHEETS; i++) {
+        struct sheet *s = &g->sheets[i];
+        pl_tex_destroy(g->gpu, &s->tex);
+        free(s->slots);
+        free(s->shelves.v);
+        free(s->fresh.v);
+    }
     void *lists[] = {
-        g->slots, g->shelves.v, g->fresh.v, g->runs.v, g->layers.v, g->parts.v, g->work.v,
-        g->weights.v,
+        g->runs.v, g->layers.v, g->parts.v, g->prints.v, g->work.v, g->weights.v,
     };
     for (size_t i = 0; i < sizeof(lists) / sizeof(lists[0]); i++)
         free(lists[i]);
     free(g);
 }
 
-static struct slot *find_slot(const ASS_GPU *g, uint64_t id)
+static struct slot *find_slot(const struct sheet *s, uint64_t id)
 {
-    int i = id * 0x9e3779b97f4a7c15u >> 32 & (g->cap_slots - 1);
-    while (g->slots[i].id && g->slots[i].id != id)
-        i = (i + 1) & (g->cap_slots - 1);
-    return &g->slots[i];
+    int i = id * 0x9e3779b97f4a7c15u >> 32 & (s->cap_slots - 1);
+    while (s->slots[i].id && s->slots[i].id != id)
+        i = (i + 1) & (s->cap_slots - 1);
+    return &s->slots[i];
 }
 
-static bool grow_slots(ASS_GPU *g)
+static bool grow_slots(struct sheet *s)
 {
-    if (g->n_slots * 2 < g->cap_slots)
+    if (s->n_slots * 2 < s->cap_slots)
         return true;
-    struct slot *old = g->slots;
-    int n = g->cap_slots;
-    g->slots = calloc(n ? n * 2 : 1024, sizeof(*old));
-    if (!g->slots) {
-        g->slots = old;
+    struct slot *old = s->slots;
+    int n = s->cap_slots;
+    s->slots = calloc(n ? n * 2 : 1024, sizeof(*old));
+    if (!s->slots) {
+        s->slots = old;
         return false;
     }
-    g->cap_slots = n ? n * 2 : 1024;
+    s->cap_slots = n ? n * 2 : 1024;
     for (int i = 0; i < n; i++) {
         if (old[i].id)
-            *find_slot(g, old[i].id) = old[i];
+            *find_slot(s, old[i].id) = old[i];
     }
     free(old);
     return true;
 }
 
-static bool reset_atlas(ASS_GPU *g, int size)
+static bool reset_sheet(ASS_GPU *g, struct sheet *s, int size)
 {
-    if (g->slots)
-        memset(g->slots, 0, g->cap_slots * sizeof(*g->slots));
-    g->n_slots = g->shelves.n = g->fresh.n = 0;
-    g->bottom = WHITE;
-    g->blank = true;
-    if (g->atlas && g->atlas->params.w == size)
+    bool masks = s == &g->sheets[MASK_SHEET];
+    if (s->slots)
+        memset(s->slots, 0, s->cap_slots * sizeof(*s->slots));
+    s->n_slots = s->shelves.n = s->fresh.n = 0;
+    s->bottom = masks ? WHITE : 0;
+    if (masks)
+        g->blank = true;
+    if (s->tex && s->tex->params.w == size)
         return true;
-    return pl_tex_recreate(g->gpu, &g->atlas, &(struct pl_tex_params) {
+    return pl_tex_recreate(g->gpu, &s->tex, &(struct pl_tex_params) {
         .w = size, .h = size, .format = g->fmt, .sampleable = true, .storable = true,
         .host_readable = g->fmt->caps & PL_FMT_CAP_HOST_READABLE,
     });
 }
 
-static bool place(ASS_GPU *g, int w, int h, ASS_GPUPlace *at)
+static bool reset_sheets(ASS_GPU *g)
 {
-    int size = g->atlas->params.w, tall = (h + 7) & ~7;
+    bool ok = true;
+    for (int i = 0; i < SHEETS; i++)
+        ok = reset_sheet(g, &g->sheets[i], g->atlas_start) && ok;
+    return ok;
+}
+
+static bool place(struct sheet *s, int w, int h, ASS_GPUPlace *at)
+{
+    int size = s->tex->params.w, tall = (h + 7) & ~7;
     if (h > 256)
         tall = h;
     if (w > size)
         return false;
-    for (int i = 0; i < g->shelves.n; i++) {
-        struct shelf *s = &g->shelves.v[i];
-        if (s->h >= h && s->h <= tall + (tall >> 2) && s->x + w <= size) {
-            *at = (ASS_GPUPlace) {s->x, s->y, w, h};
-            s->x += w;
+    for (int i = 0; i < s->shelves.n; i++) {
+        struct shelf *k = &s->shelves.v[i];
+        if (k->h >= h && k->h <= tall + (tall >> 2) && k->x + w <= size) {
+            *at = (ASS_GPUPlace) {k->x, k->y, w, h};
+            k->x += w;
             return true;
         }
     }
-    if (g->bottom + h > size)
+    if (s->bottom + h > size)
         return false;
-    if (g->bottom + tall > size)
+    if (s->bottom + tall > size)
         tall = h;
-    struct shelf *s = PUSH(&g->shelves);
-    if (!s)
+    struct shelf *k = PUSH(&s->shelves);
+    if (!k)
         return false;
-    *s = (struct shelf) {g->bottom, tall, w};
-    *at = (ASS_GPUPlace) {0, g->bottom, w, h};
-    g->bottom += tall;
+    *k = (struct shelf) {s->bottom, tall, w};
+    *at = (ASS_GPUPlace) {0, s->bottom, w, h};
+    s->bottom += tall;
     return true;
 }
 
-static bool admit(ASS_GPU *g, const struct ba_sketch *s)
+static bool admit(ASS_GPU *g, struct sheet *to, const struct ba_sketch *s)
 {
-    if (!grow_slots(g))
+    if (!grow_slots(to))
         return false;
-    if (find_slot(g, s->id)->id)
+    if (find_slot(to, s->id)->id)
         return true;
-    if (s->src && (!admit(g, s->src) || !admit(g, s->clip)))
+    if (s->src && (!admit(g, to, s->src) || !admit(g, to, s->clip)))
         return false;
-    struct slot slot = {.id = s->id};
-    for (int i = 0; i < SKETCH_PARTS; i++) {
-        if (s->parts[i].w && !place(g, s->parts[i].w, s->parts[i].h, &slot.at[i]))
+    for (int i = 0; i < s->n_prints; i++) {
+        if (!admit(g, &g->sheets[LETTER_SHEET], s->prints[i].letter))
             return false;
     }
-    if (!grow_slots(g))
+    struct slot slot = {.id = s->id};
+    for (int i = 0; i < SKETCH_PARTS; i++) {
+        if (s->parts[i].w && !place(to, s->parts[i].w, s->parts[i].h, &slot.at[i])) {
+            g->full = to;
+            return false;
+        }
+    }
+    if (!grow_slots(to))
         return false;
-    const struct ba_sketch **fresh = PUSH(&g->fresh);
+    const struct ba_sketch **fresh = PUSH(&to->fresh);
     if (!fresh)
         return false;
     *fresh = s;
-    *find_slot(g, s->id) = slot;
-    g->n_slots++;
+    *find_slot(to, s->id) = slot;
+    to->n_slots++;
     return true;
 }
 
 static bool admit_all(ASS_GPU *g, const ASS_Scene *scene)
 {
+    g->full = NULL;
     for (int i = 0; i < scene->n; i++) {
-        if (scene->sketches[i] && !admit(g, scene->sketches[i]))
+        if (scene->sketches[i] && !admit(g, &g->sheets[MASK_SHEET], scene->sketches[i]))
             return false;
     }
     return true;
@@ -321,18 +368,21 @@ static bool admit_all(ASS_GPU *g, const ASS_Scene *scene)
 
 static bool settle(ASS_GPU *g, const ASS_Scene *scene)
 {
-    g->fresh.n = 0;
-    if (!g->atlas && !reset_atlas(g, g->atlas_start))
-        return false;
-    if (admit_all(g, scene))
-        return true;
-    for (int size = g->atlas->params.w; size <= g->atlas_max; size *= 2) {
-        if (!reset_atlas(g, size))
+    struct sheet *masks = &g->sheets[MASK_SHEET], *letters = &g->sheets[LETTER_SHEET];
+    masks->fresh.n = letters->fresh.n = masks->resets = letters->resets = 0;
+    while (!admit_all(g, scene)) {
+        struct sheet *s = g->full;
+        if (!s)
             return false;
-        if (admit_all(g, scene))
-            return true;
+        int size = s->tex->params.w;
+        if (s->resets++)
+            size *= 2;
+        if (size > g->atlas_max || !reset_sheet(g, s, size))
+            return false;
+        if (s == letters && !reset_sheet(g, masks, masks->tex->params.w))
+            return false;
     }
-    return false;
+    return true;
 }
 
 static void add_work(ASS_GPU *g, int stage, uint32_t index, int groups, uint32_t a, uint32_t b)
@@ -469,17 +519,49 @@ static void add_part(ASS_GPU *g, int stage, const struct part *p)
     add_tiles(g, stage, g->parts.n - 1, p->w, p->h);
 }
 
-static void add_sketch(ASS_GPU *g, const struct ba_sketch *s)
+static void add_sketch(ASS_GPU *g, int stage, const struct ba_sketch *s)
 {
     int first = add_layer(g, &s->layers[0]), second = add_layer(g, &s->layers[1]);
-    const struct slot *slot = find_slot(g, s->id);
+    const struct slot *slot = find_slot(&g->sheets[stage == INK ? LETTER_SHEET : MASK_SHEET], s->id);
     for (int i = 0; i < SKETCH_PARTS; i++) {
         const struct ba_part *p = &s->parts[i];
         if (!p->w)
             continue;
-        add_part(g, PAINT, &(struct part) {
+        add_part(g, stage, &(struct part) {
             .x = slot->at[i].x, .y = slot->at[i].y, .w = p->w, .h = p->h,
+            .off_x = -p->margin, .off_y = -p->margin,
             .layer = p->layer ? second : first, .hole = p->hole < 0 ? -1 : first,
+            .hole_x = p->hole_x, .hole_y = p->hole_y,
+            .shift_x = p->shift_x, .shift_y = p->shift_y,
+        });
+    }
+}
+
+static void add_cast(ASS_GPU *g, const struct ba_sketch *s)
+{
+    const struct slot *slot = find_slot(&g->sheets[MASK_SHEET], s->id);
+    int first = g->prints.n;
+    if (!reserve(&g->prints, first + s->n_prints, sizeof(*g->prints.v))) {
+        g->broken = true;
+        return;
+    }
+    g->prints.n += s->n_prints;
+    for (int i = 0; i < s->n_prints; i++) {
+        const struct ba_print *p = &s->prints[i];
+        const ASS_GPUPlace *at = &find_slot(&g->sheets[LETTER_SHEET], p->letter->id)->at[0];
+        struct print *out = &g->prints.v[first + i];
+        *out = (struct print) {.at = {at->x, at->y, at->w, at->h}};
+        for (int j = 0; j < 3; j++)
+            memcpy(out->m[j], p->m[j], sizeof(p->m[j]));
+        out->m[0][3] = p->last;
+    }
+    for (int i = 0; i < SKETCH_PARTS; i++) {
+        const struct ba_part *p = &s->parts[i];
+        if (!p->w)
+            continue;
+        add_part(g, CAST, &(struct part) {
+            .x = slot->at[i].x, .y = slot->at[i].y, .w = p->w, .h = p->h,
+            .layer = first + p->layer, .hole = p->hole < 0 ? -1 : first,
             .hole_x = p->hole_x, .hole_y = p->hole_y,
             .shift_x = p->shift_x, .shift_y = p->shift_y,
         });
@@ -488,9 +570,10 @@ static void add_sketch(ASS_GPU *g, const struct ba_sketch *s)
 
 static void add_clip(ASS_GPU *g, const struct ba_sketch *s)
 {
-    const ASS_GPUPlace *at = &find_slot(g, s->id)->at[0];
-    const ASS_GPUPlace *src = &find_slot(g, s->src->id)->at[s->src_part];
-    const ASS_GPUPlace *clip = &find_slot(g, s->clip->id)->at[0];
+    const struct sheet *masks = &g->sheets[MASK_SHEET];
+    const ASS_GPUPlace *at = &find_slot(masks, s->id)->at[0];
+    const ASS_GPUPlace *src = &find_slot(masks, s->src->id)->at[s->src_part];
+    const ASS_GPUPlace *clip = &find_slot(masks, s->clip->id)->at[0];
     bool es = g->gpu->glsl.gles;
     add_part(g, es ? LIFT : CLIP, &(struct part) {
         .layer = g->n_cells,
@@ -558,7 +641,7 @@ ASS_GPU *ass_gpu_create(pl_gpu gpu)
         }
     }
     g->bufs = g->inputs[0];
-    if (!reset_atlas(g, g->atlas_start) || !fit_buffer(g, CELLS, MIN_CELLS * 4)) {
+    if (!reset_sheets(g) || !fit_buffer(g, CELLS, MIN_CELLS * 4)) {
         ass_gpu_destroy(g);
         return NULL;
     }
@@ -603,8 +686,17 @@ static void run_stage(ASS_GPU *g, int stage, int groups)
     struct pl_desc_binding bound[BINDS] = {0};
     int n = 0;
     for (int i = 0; i < BINDS; i++) {
-        if (stages[stage].uses & USES(i))
-            bound[n++].object = i == CELLS ? g->cells : i < BUFFERS ? g->bufs[i] : (void *) g->atlas;
+        if (!(stages[stage].uses & USES(i)))
+            continue;
+        if (i == CELLS)
+            bound[n].object = g->cells;
+        else if (i < BUFFERS)
+            bound[n].object = g->bufs[i];
+        else
+            bound[n].object = g->sheets[i == LETTERS || stage == INK ? LETTER_SHEET : MASK_SHEET].tex;
+        if (i == LETTERS)
+            bound[n].sample_mode = PL_TEX_SAMPLE_LINEAR;
+        n++;
     }
     pl_pass_run(g->gpu, &(struct pl_pass_run_params) {
         .pass = g->passes[stage],
@@ -665,39 +757,52 @@ static bool flush(ASS_GPU *g)
          send_points(g) &&
          send(g, LAYERS, g->layers.v, g->layers.n * sizeof(*g->layers.v)) &&
          send(g, PARTS, g->parts.v, g->parts.n * sizeof(*g->parts.v)) &&
+         send(g, PRINTS, g->prints.v, g->prints.n * sizeof(*g->prints.v)) &&
          send(g, WORK, g->work.v, g->work.n * sizeof(*g->work.v)) &&
          send(g, WEIGHTS, g->weights.v, g->weights.n * sizeof(*g->weights.v));
     for (int i = 0; ok && i < STAGES; i++)
         run_stage(g, i, g->groups[i]);
     for (int i = 0; i < STAGES; i++)
         g->lists[i].n = g->groups[i] = 0;
-    g->n_points = g->runs.n = g->layers.n = g->parts.n = g->weights.n = 0;
+    g->n_points = g->runs.n = g->layers.n = g->parts.n = 0;
+    g->prints.n = g->weights.n = 0;
     g->n_edge_cells = g->n_cells = 0;
     return ok;
 }
 
-static bool paint(ASS_GPU *g)
+static bool paint_sheet(ASS_GPU *g, int stage, const struct sheet *to)
 {
-    if (g->blank)
-        add_part(g, PAINT, &(struct part) {.w = WHITE, .h = WHITE, .layer = -1});
     bool ok = true;
-    for (int i = 0; ok && i < g->fresh.n; i++) {
-        const struct ba_sketch *s = g->fresh.v[i];
-        if (s->src)
+    for (int i = 0; ok && i < to->fresh.n; i++) {
+        const struct ba_sketch *s = to->fresh.v[i];
+        if (s->src || s->n_prints)
             continue;
         size_t edges = edge_cells(&s->layers[0]) + edge_cells(&s->layers[1]);
         size_t soft = blur_cells(&s->layers[0]) + blur_cells(&s->layers[1]);
         if (g->n_edge_cells + g->n_cells && g->n_edge_cells + g->n_cells + edges + soft > MAX_CELLS)
             ok = flush(g);
         g->n_cells += soft;
-        add_sketch(g, s);
+        add_sketch(g, stage, s);
     }
-    ok = ok && flush(g);
-    for (int i = 0; ok && i < g->fresh.n; i++) {
-        const struct ba_sketch *s = g->fresh.v[i];
+    return ok;
+}
+
+static bool paint(ASS_GPU *g)
+{
+    const struct sheet *masks = &g->sheets[MASK_SHEET];
+    if (g->blank)
+        add_part(g, PAINT, &(struct part) {.w = WHITE, .h = WHITE, .layer = -1});
+    bool ok = paint_sheet(g, INK, &g->sheets[LETTER_SHEET]) && paint_sheet(g, PAINT, masks) &&
+              flush(g);
+    for (int i = 0; ok && i < masks->fresh.n; i++) {
+        if (masks->fresh.v[i]->n_prints)
+            add_cast(g, masks->fresh.v[i]);
+    }
+    for (int i = 0; ok && i < masks->fresh.n; i++) {
+        const struct ba_sketch *s = masks->fresh.v[i];
         if (!s->src)
             continue;
-        const ASS_GPUPlace *at = &find_slot(g, s->id)->at[0];
+        const ASS_GPUPlace *at = &find_slot(masks, s->id)->at[0];
         if (g->n_cells && g->n_cells + (size_t) at->w * at->h > MAX_CELLS)
             ok = flush(g);
         add_clip(g, s);
@@ -724,20 +829,20 @@ bool ass_gpu_draw(ASS_GPU *g, const ASS_Scene *scene, pl_tex *atlas, ASS_GPUPlac
 {
     g->broken = false;
     if (!settle(g, scene) || !paint(g)) {
-        reset_atlas(g, g->atlas_start);
+        reset_sheets(g);
         return false;
     }
     g->blank = false;
-    g->fresh.n = 0;
+    const struct sheet *masks = &g->sheets[MASK_SHEET];
     for (int i = 0; i < scene->n; i++) {
         const ASS_ScenePart *p = &scene->parts[i];
         if (!scene->sketches[i]) {
             places[i] = (ASS_GPUPlace) {2, 2, 4, 4};
             continue;
         }
-        const ASS_GPUPlace *at = &find_slot(g, scene->sketches[i]->id)->at[p->part];
+        const ASS_GPUPlace *at = &find_slot(masks, scene->sketches[i]->id)->at[p->part];
         places[i] = (ASS_GPUPlace) {at->x + p->src_x, at->y + p->src_y, p->w, p->h};
     }
-    *atlas = g->atlas;
+    *atlas = masks->tex;
     return true;
 }

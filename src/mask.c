@@ -430,7 +430,7 @@ static struct plan plan_mask(const struct ba_draw *d)
     return p;
 }
 
-static struct ba_rect join_rects(struct ba_rect a, struct ba_rect b)
+struct ba_rect ba_join_rects(struct ba_rect a, struct ba_rect b)
 {
     return (struct ba_rect) {
         a.x0 < b.x0 ? a.x0 : b.x0, a.y0 < b.y0 ? a.y0 : b.y0,
@@ -438,7 +438,7 @@ static struct ba_rect join_rects(struct ba_rect a, struct ba_rect b)
     };
 }
 
-static struct ba_bitmap layer_area(const struct ba_layer *l, struct ba_rect at)
+struct ba_bitmap ba_layer_area(const struct ba_layer *l, struct ba_rect at)
 {
     if (!l->w)
         return (struct ba_bitmap) {0};
@@ -467,7 +467,7 @@ static void sketch_edge(struct ba_scratch *s, const struct ba_draw *d, bool box,
     }
     if (!some[0] && !some[1])
         return;
-    *at = some[0] && some[1] ? join_rects(side[0], side[1]) : side[some[0] ? 0 : 1];
+    *at = some[0] && some[1] ? ba_join_rects(side[0], side[1]) : side[some[0] ? 0 : 1];
     if (some[1])
         ba_sketch_path(out, 1, 1, s, at);
     border_path(s, d, 0);
@@ -500,19 +500,27 @@ static void sketch_mask(struct ba_scratch *s, const struct ba_draw *d, struct ba
         return;
     struct ba_rect at;
     struct ba_bitmap fill = {0}, edge = {0};
-    if (p.fill) {
+    int first_edge = 1;
+    bool wants_edge = p.see_edge || (p.edge && p.see_shadow);
+    if (d->cast) {
+        if (p.fill)
+            ba_print_letters(k, &fill, d, false);
+        first_edge = k->n_prints;
+        if (wants_edge)
+            ba_print_letters(k, &edge, d, true);
+    } else if (p.fill) {
         fill_path(s, d);
         if (ba_sketch_bounds(&s->path, d->crop, &at)) {
             ba_sketch_path(k, 0, 0, s, &at);
             ba_sketch_blur(&k->layers[0], p.soft_fill ? p.vx : 0, p.soft_fill ? p.vy : 0,
                            p.soft_fill ? d->filter.be : 0);
-            fill = layer_area(&k->layers[0], at);
+            fill = ba_layer_area(&k->layers[0], at);
         }
     }
-    if (p.see_edge || (p.edge && p.see_shadow)) {
+    if (wants_edge && !d->cast) {
         sketch_edge(s, d, p.box, k, &at);
         ba_sketch_blur(&k->layers[1], p.vx, p.vy, d->filter.be);
-        edge = layer_area(&k->layers[1], at);
+        edge = ba_layer_area(&k->layers[1], at);
     }
     if (p.see_fill) {
         m->fill = fill;
@@ -520,7 +528,7 @@ static void sketch_mask(struct ba_scratch *s, const struct ba_draw *d, struct ba
     }
     if (p.see_edge && (p.border || !p.box)) {
         m->border = edge;
-        set_part(k, &m->border, SKETCH_BORDER, 1, p.cut_edge ? &fill : NULL);
+        set_part(k, &m->border, SKETCH_BORDER, first_edge, p.cut_edge ? &fill : NULL);
     }
     if (!p.see_shadow)
         return;
@@ -536,7 +544,7 @@ static void sketch_mask(struct ba_scratch *s, const struct ba_draw *d, struct ba
             return;
     }
     m->shadow = p.edge ? edge : fill;
-    set_part(k, &m->shadow, SKETCH_SHADOW, p.edge, holed ? &fill : NULL);
+    set_part(k, &m->shadow, SKETCH_SHADOW, p.edge ? first_edge : 0, holed ? &fill : NULL);
     if (m->shadow.sketch && (ix != sx || iy != sy)) {
         struct ba_part *part = &k->parts[SKETCH_SHADOW];
         part->shift_x = sx - ix;
@@ -572,7 +580,7 @@ static void ask(ASS_Renderer *r, struct ba_area *a, struct ba_rect need)
 {
     if (need.x0 >= need.x1 || need.y0 >= need.y1)
         need = (struct ba_rect) {0};
-    a->need = a->asked == r->frame ? join_rects(a->need, need) : need;
+    a->need = a->asked == r->frame ? ba_join_rects(a->need, need) : need;
     a->asked = r->frame;
 }
 
@@ -741,7 +749,7 @@ static void clip_job(void *ctx, int i, int worker)
         struct ba_sketch *k = ba_sketch_new();
         if (k && ba_sketch_path(k, 0, 0, s, &at)) {
             ba_sketch_blur(&k->layers[0], 0, 0, 0);
-            m->b = layer_area(&k->layers[0], at);
+            m->b = ba_layer_area(&k->layers[0], at);
             set_part(k, &m->b, SKETCH_FILL, 0, NULL);
         } else {
             ba_sketch_unref(k);

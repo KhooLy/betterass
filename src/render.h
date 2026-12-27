@@ -1,5 +1,7 @@
 #pragma once
 
+#include <math.h>
+
 #include "font.h"
 #include "map.h"
 #include "pool.h"
@@ -97,10 +99,21 @@ struct ba_lod {
     bool ready;
 };
 
+struct ba_letter_key {
+    uint32_t shape, stroke;
+    int size, blur_x, blur_y;
+};
+
+struct ba_spread {
+    bool known;
+    int blur_x, blur_y, be;
+    double sx, sy;
+};
+
 struct ba_letter {
     struct ba_stamp stamp;
-    struct ba_soft soft;
-    double scale;
+    struct ba_sketch *sketch;
+    double scale, var_x, var_y;
     const struct ba_stroke *stroke;
     struct ba_lod *lod[2];
 };
@@ -112,6 +125,7 @@ struct ba_item {
     struct ba_stroke *stroke;
     struct ba_lod *lod, *edge_lod[2];
     struct ba_letter *letter[2];
+    struct ba_letter_key key[2];
     double fill[3][3], edge[3][3];
 };
 
@@ -266,6 +280,7 @@ struct ba_desk {
     BA_VEC(struct ba_stroke *) stroke_jobs;
     BA_VEC(struct ba_lod *) lod_jobs;
     BA_VEC(struct ba_letter *) letter_jobs;
+    struct ba_spread spread;
 };
 
 struct ass_renderer {
@@ -367,12 +382,26 @@ struct ba_eval {
 };
 
 bool ba_vec_reserve(void *vec, int n, size_t size);
-#define ba_push(vec) (ba_vec_reserve(vec, (vec)->n + 1, sizeof(*(vec)->v)) ? \
+#define ba_push(vec) ((vec)->n < (vec)->cap || \
+                      ba_vec_reserve(vec, (vec)->n + 1, sizeof(*(vec)->v)) ? \
                       &(vec)->v[(vec)->n++] : NULL)
 
 static inline uint32_t ba_new_id(ASS_Renderer *r)
 {
     return __atomic_add_fetch(&r->next_id, 1, __ATOMIC_RELAXED);
+}
+
+static inline int ba_notch(double v, int steps, double up)
+{
+    int e;
+    double m = 2 * frexp(v, &e);
+    return (e - 1) * steps + (int) ((m - 1) * steps + up);
+}
+
+static inline double ba_notch_value(int notch, int steps)
+{
+    int e = notch >= 0 ? notch / steps : -((steps - 1 - notch) / steps);
+    return ldexp(1 + (double) (notch - e * steps) / steps, e);
 }
 
 static inline int32_t ba_d6(double v)
@@ -404,9 +433,13 @@ bool ba_eval_event(struct ba_eval *s, struct ba_desk *desk, ASS_Event *event,
                    const struct ba_program *prog);
 bool ba_layout_event(struct ba_eval *s);
 bool ba_repaint(struct ba_draw *w, const struct ba_look *looks);
-bool ba_letters_fit(const struct ba_item *items, const struct ba_draw *w);
+bool ba_letters_fit(struct ba_desk *desk, struct ba_item *items, const struct ba_draw *w);
 void ba_find_letters(struct ba_desk *desk, struct ba_item *items, const struct ba_draw *w);
 void ba_letter_job(void *ctx, int i, int worker);
+void ba_print_letters(struct ba_sketch *k, struct ba_bitmap *out, const struct ba_draw *d,
+                      bool border);
+struct ba_bitmap ba_layer_area(const struct ba_layer *l, struct ba_rect at);
+struct ba_rect ba_join_rects(struct ba_rect a, struct ba_rect b);
 bool ba_cast_letters(struct ba_bitmap *out, const struct ba_draw *d, bool border);
 void ba_letter_drop(void *v);
 size_t ba_letter_size(const void *v);

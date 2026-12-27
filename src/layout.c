@@ -13,7 +13,7 @@
 #define STROKE_UNIT 16
 #define MIN_Z (1.0 / 16)
 #define BRIEF_EVENT 100
-#define BORDER_STEPS 16.0
+#define BORDER_STEPS 12
 #define CROP_GRID 64
 #define WORTH_CROP 0.75
 #define SIGMA_STEPS 4
@@ -1105,36 +1105,47 @@ struct key {
 static bool key_int(void *vec, int32_t v)
 {
     struct key *key = vec;
-    if (!ba_vec_reserve(key, key->n + 4, 1))
+    if (key->n + 4 > key->cap && !ba_vec_reserve(key, key->n + 4, 1))
         return false;
     memcpy(key->v + key->n, &v, 4);
     key->n += 4;
     return true;
 }
 
+typedef double fours __attribute__((vector_size(32)));
+typedef int64_t long_fours __attribute__((vector_size(32)));
+
+#define FOUR_PICK(test, a, b) (((test) & (long_fours) (a)) | (~(test) & (long_fours) (b)))
+
 static void key_corners(void *key, double m[3][3], struct ba_rect box, int ox, int oy,
                         double steps)
 {
-    int xs[2] = {box.x0, box.x1}, ys[2] = {box.y0, box.y1};
-    for (int i = 0; i < 4; i++) {
-        double x = xs[i & 1], y = ys[i >> 1];
-        double z = greater(m[2][0] * x + m[2][1] * y + m[2][2], MIN_Z);
-        double px = (m[0][0] * x + m[0][1] * y + m[0][2]) / z - ox;
-        double py = (m[1][0] * x + m[1][1] * y + m[1][2]) / z - oy;
-        key_int(key, lrint(lesser(greater(px, -1e7), 1e7) * steps));
-        key_int(key, lrint(lesser(greater(py, -1e7), 1e7) * steps));
-    }
+    struct key *out = key;
+    if (!ba_vec_reserve(out, out->n + 32, 1))
+        return;
+    fours x = {box.x0, box.x1, box.x0, box.x1}, y = {box.y0, box.y0, box.y1, box.y1};
+    fours z = m[2][0] * x + m[2][1] * y + m[2][2], low = {MIN_Z, MIN_Z, MIN_Z, MIN_Z};
+    fours k = 1 / (fours) FOUR_PICK(z > low, z, low);
+    fours at[2] = {
+        ((m[0][0] * x + m[0][1] * y + m[0][2]) * k - ox) * steps,
+        ((m[1][0] * x + m[1][1] * y + m[1][2]) * k - oy) * steps,
+    };
+    int32_t v[8];
+    for (int i = 0; i < 8; i++)
+        v[i] = lrint(lesser(greater(at[i & 1][i >> 1], -1e9), 1e9));
+    memcpy(out->v + out->n, v, sizeof(v));
+    out->n += sizeof(v);
 }
 
 static bool moving(const struct ba_eval *s)
 {
-    return s->r->fast && !s->r->want_scene &&
+    return s->r->fast &&
            (s->until <= s->now + 1 || s->event->Duration <= BRIEF_EVENT);
 }
 
 static double round_border(double v)
 {
-    return v > 0 ? exp2(rint(log2(v) * BORDER_STEPS) / BORDER_STEPS) : 0;
+    return v > 0 ? ba_notch_value(ba_notch(v, BORDER_STEPS, 0.5), BORDER_STEPS) : 0;
 }
 
 static struct ba_stroke *find_stroke(const struct layout *t, const struct ba_look *l,
@@ -1452,7 +1463,7 @@ static void finish_draw(struct drawer *d)
     struct ba_draw *w = d->cur;
     if (!w)
         return;
-    w->cast = moving(d->t->s) && w->n && ba_letters_fit(desk->items.v + w->first, w);
+    w->cast = moving(d->t->s) && w->n && ba_letters_fit(desk, desk->items.v + w->first, w);
     if (desk->ahead)
         ba_pick_lods(desk, desk->items.v + w->first, w);
     if (!w->n || desk->ahead || !fit_crop(d)) {

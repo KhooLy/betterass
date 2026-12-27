@@ -13,7 +13,8 @@ static const char structs_glsl[] =
 "    float shift_x, shift_y;\n"
 "    int clip_x, clip_y, clip_w, clip_h, inverse, off_x, off_y;\n"
 "    int spare;\n"
-"};\n";
+"};\n"
+"struct Print { vec4 u, v, w, at; };\n";
 
 static const char common_glsl[] =
 "#define GROUP (gl_WorkGroupID.y * 1024u + gl_WorkGroupID.x)\n"
@@ -219,7 +220,22 @@ static const char blur_glsl[] =
 
 static const char paint_glsl[] =
 "layout(local_size_x = 8, local_size_y = 8) in;\n"
-"#ifndef CLIP\n"
+"#if defined(CAST)\n"
+"float value(int i, ivec2 p)\n"
+"{\n"
+"    vec3 q = vec3(p, 1.0);\n"
+"    float sum = 0.0;\n"
+"    for (;; i++) {\n"
+"        vec2 uv = vec2(dot(prints[i].u.xyz, q), dot(prints[i].v.xyz, q));\n"
+"        uv = uv / dot(prints[i].w.xyz, q) + 0.5;\n"
+"        vec4 at = prints[i].at;\n"
+"        if (all(greaterThan(uv, vec2(0.5))) && all(lessThan(uv, at.zw - 0.5)))\n"
+"            sum += textureLod(letters, (at.xy + uv) / vec2(textureSize(letters, 0)), 0.0).r;\n"
+"        if (prints[i].u.w != 0.0)\n"
+"            return min(sum, 1.0);\n"
+"    }\n"
+"}\n"
+"#elif !defined(CLIP)\n"
 "float value(int i, ivec2 p)\n"
 "{\n"
 "    if (layers[i].blurred == 0)\n"
@@ -234,6 +250,8 @@ static const char paint_glsl[] =
 "    return mix(mix(small(i, b, q), small(i, b, q + ivec2(1, 0)), f.x),\n"
 "               mix(small(i, b, q + ivec2(0, 1)), small(i, b, q + ivec2(1, 1)), f.x), f.y);\n"
 "}\n"
+"#endif\n"
+"#ifndef CLIP\n"
 "float holed(int k, ivec2 p)\n"
 "{\n"
 "    float v = value(parts[k].layer, p);\n"
@@ -264,6 +282,7 @@ static const char paint_glsl[] =
 "        m = imageLoad(atlas, ivec2(parts[k].clip_x, parts[k].clip_y) + c).r;\n"
 "    v *= parts[k].inverse != 0 ? 1.0 - m : m;\n"
 "#else\n"
+"    p += ivec2(parts[k].off_x, parts[k].off_y);\n"
 "    if (parts[k].layer < 0) {\n"
 "        v = 1.0;\n"
 "    } else if (parts[k].shift_x == 0.0 && parts[k].shift_y == 0.0) {\n"

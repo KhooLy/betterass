@@ -22,17 +22,13 @@ struct slope {
 
 static bool slope_at(struct slope *d, const double m[3][3], const float box[4])
 {
-    double lo = 1e9, hi = 0;
-    for (int i = 0; i < 4; i++) {
-        double z = m[2][0] * box[i & 1 ? 2 : 0] + m[2][1] * box[i & 2 ? 3 : 1] + m[2][2];
-        lo = fmin(lo, z);
-        hi = fmax(hi, z);
-    }
+    double x = (box[0] + box[2]) / 2, y = (box[1] + box[3]) / 2;
+    double z = m[2][0] * x + m[2][1] * y + m[2][2];
+    double off = fabs(m[2][0] * (box[2] - x)) + fabs(m[2][1] * (box[3] - y));
+    double lo = z - off, hi = z + off;
     if (lo < 0.0625 || hi > 1.2 * lo)
         return false;
     d->tilt = hi / lo - 1;
-    double x = (box[0] + box[2]) / 2, y = (box[1] + box[3]) / 2;
-    double z = m[2][0] * x + m[2][1] * y + m[2][2];
     double at_x = (m[0][0] * x + m[0][1] * y + m[0][2]) / z;
     double at_y = (m[1][0] * x + m[1][1] * y + m[1][2]) / z;
     d->xx = (m[0][0] - at_x * m[2][0]) / z;
@@ -141,8 +137,8 @@ bool ba_stamp_fits(const double m[3][3], const float box[4], double bend, double
     if (!slope_at(&d, m, box))
         return false;
     double w = box[2] - box[0], h = box[3] - box[1];
-    *sx = hypot(d.xx, d.yx);
-    *sy = hypot(d.xy, d.yy);
+    *sx = sqrt(d.xx * d.xx + d.yx * d.yx);
+    *sy = sqrt(d.xy * d.xy + d.yy * d.yy);
     return (w * fabs(d.xx) + h * fabs(d.xy)) * d.tilt <= bend &&
            fabs(d.xx * d.yy - d.xy * d.yx) > 0.5 * *sx * *sy && *sx < 4 * *sy && *sy < 4 * *sx;
 }
@@ -193,10 +189,10 @@ bool ba_stamp_place(struct ba_cast *c, const struct ba_stamp *t, const double m[
             return false;
         double px = (m[0][0] * x + m[0][1] * y + m[0][2]) / z;
         double py = (m[1][0] * x + m[1][1] * y + m[1][2]) / z;
-        x0 = fmin(x0, px);
-        y0 = fmin(y0, py);
-        x1 = fmax(x1, px);
-        y1 = fmax(y1, py);
+        x0 = px < x0 ? px : x0;
+        y0 = py < y0 ? py : y0;
+        x1 = px > x1 ? px : x1;
+        y1 = py > y1 ? py : y1;
     }
     if (!(x0 > -1e6 && y0 > -1e6 && x1 < 1e6 && y1 < 1e6))
         return false;
@@ -315,8 +311,7 @@ static void cast(struct ba_bitmap *out, const struct ba_cast *c)
     }
 }
 
-bool ba_stamp_draw(struct ba_bitmap *out, const struct ba_cast *casts, int n,
-                   struct ba_rect crop)
+struct ba_rect ba_stamp_box(const struct ba_cast *casts, int n, struct ba_rect crop)
 {
     struct ba_rect at = casts[0].box;
     for (int i = 1; i < n; i++) {
@@ -330,6 +325,13 @@ bool ba_stamp_draw(struct ba_bitmap *out, const struct ba_cast *casts, int n,
     at.y0 = at.y0 > crop.y0 ? at.y0 : crop.y0;
     at.x1 = at.x1 < crop.x1 ? at.x1 : crop.x1;
     at.y1 = at.y1 < crop.y1 ? at.y1 : crop.y1;
+    return at;
+}
+
+bool ba_stamp_draw(struct ba_bitmap *out, const struct ba_cast *casts, int n,
+                   struct ba_rect crop)
+{
+    struct ba_rect at = ba_stamp_box(casts, n, crop);
     if (!ba_bitmap_alloc(out, at.x0, at.y0, at.x1 - at.x0, at.y1 - at.y0))
         return false;
     if (!out->px)

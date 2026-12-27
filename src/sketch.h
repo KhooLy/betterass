@@ -25,6 +25,13 @@ struct ba_part {
     int layer, hole;
     int off_x, off_y, hole_x, hole_y;
     float shift_x, shift_y;
+    int margin;
+};
+
+struct ba_print {
+    struct ba_sketch *letter;
+    float m[3][3];
+    bool last;
 };
 
 struct ba_sketch {
@@ -35,6 +42,8 @@ struct ba_sketch {
     struct ba_part parts[SKETCH_PARTS];
 
     struct ba_sketch *src, *clip;
+    struct ba_print *prints;
+    int n_prints;
     int src_part, src_x, src_y, clip_x, clip_y;
     bool inverse;
 };

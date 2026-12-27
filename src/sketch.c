@@ -33,6 +33,9 @@ void ba_sketch_unref(struct ba_sketch *s)
         return;
     for (int i = 0; i < 4; i++)
         free(s->layers[i / 2].pts[i % 2]);
+    for (int i = 0; i < s->n_prints; i++)
+        ba_sketch_unref(s->prints[i].letter);
+    free(s->prints);
     ba_sketch_unref(s->src);
     ba_sketch_unref(s->clip);
     free(s);
