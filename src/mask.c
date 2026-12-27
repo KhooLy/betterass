@@ -57,6 +57,11 @@ static void drop_clipped(void *v)
     ba_bitmap_free(&((struct ba_clipped *) v)->b);
 }
 
+static void drop_rim(void *v)
+{
+    ba_bitmap_free(&((struct ba_rim *) v)->b);
+}
+
 static size_t bytes(const struct ba_bitmap *b)
 {
     return (size_t) b->stride * b->h;
@@ -72,6 +77,12 @@ static size_t mask_size(const void *v)
     const struct ba_mask *m = v;
     return sizeof(*m) + bytes(&m->fill) + bytes(&m->border) + bytes(&m->shadow) +
            sketch_size(m->sketch);
+}
+
+static size_t rim_size(const void *v)
+{
+    const struct ba_rim *e = v;
+    return sizeof(*e) + bytes(&e->b);
 }
 
 static size_t clip_size(const void *v)
@@ -96,6 +107,7 @@ void ba_mask_maps(ASS_Renderer *r)
     ba_map_init(&r->glyph_ids, 16, NULL, NULL);
     ba_map_init(&r->programs, 16, drop_block, NULL);
     ba_map_init(&r->masks, sizeof(struct ba_mask), drop_mask, mask_size);
+    ba_map_init(&r->rims, sizeof(struct ba_rim), drop_rim, rim_size);
     ba_map_init(&r->clips, sizeof(struct ba_clip_mask), drop_clip, clip_size);
     ba_map_init(&r->clipped, sizeof(struct ba_clipped), drop_clipped, clipped_size);
 }
@@ -512,6 +524,18 @@ static void sketch_mask(struct ba_scratch *s, const struct ba_draw *d, struct ba
     }
 }
 
+static void rim_job(void *ctx, int i, int worker)
+{
+    ASS_Renderer *r = ctx;
+    struct ba_draw d = r->draws.v[r->rim_jobs.v[i]];
+    struct ba_scratch *s = &r->scratch[worker];
+    struct ba_soft soft = ba_soft(variance(d.filter.blur_x), variance(d.filter.blur_y), d.filter.be);
+    d.x = d.rim_x;
+    d.y = d.rim_y;
+    raster_border(s, &d, &d.rim->b, &soft);
+    ba_bitmap_blur(s, &d.rim->b, &soft);
+}
+
 static void mask_job(void *ctx, int i, int worker)
 {
     ASS_Renderer *r = ctx;
@@ -536,13 +560,18 @@ static void mask_job(void *ctx, int i, int worker)
     }
     if (p.see_edge || (p.edge && p.see_shadow)) {
         struct ba_soft left = soft;
-        if (p.box) {
+        if (d->rim) {
+            copy(&m->border, &d->rim->b);
+            m->border.x += d->rim_x - d->x;
+            m->border.y += d->rim_y - d->y;
+        } else if (p.box) {
             box_path(s, d);
             ba_raster_soft(s, &m->border, d->crop, &left);
         } else {
             raster_border(s, d, &m->border, &left);
         }
-        ba_bitmap_blur(s, &m->border, &soft);
+        if (!d->rim)
+            ba_bitmap_blur(s, &m->border, &left);
     }
 
     if (p.cut_edge && !p.in_shadow)
@@ -611,6 +640,10 @@ void ba_run_shape_jobs(ASS_Renderer *r)
 void ba_run_jobs(ASS_Renderer *r)
 {
     ba_run_shape_jobs(r);
+    ba_pool_run(r->pool, rim_job, r, r->rim_jobs.n);
+    for (int i = 0; i < r->rim_jobs.n; i++)
+        r->mask_bytes += rim_size(r->draws.v[r->rim_jobs.v[i]].rim);
+    r->rim_jobs.n = 0;
     ba_pool_run(r->pool, mask_job, r, r->mask_jobs.n);
     for (int i = 0; i < r->mask_jobs.n; i++)
         r->mask_bytes += mask_size(r->draws.v[r->mask_jobs.v[i]].mask);

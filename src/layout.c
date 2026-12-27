@@ -12,6 +12,19 @@
 
 #define STROKE_UNIT 16
 #define MIN_Z (1.0 / 16)
+#define CROP_GRID 64
+#define WORTH_CROP 0.75
+#define SIGMA_STEPS 4
+
+static inline double lesser(double a, double b)
+{
+    return a < b ? a : b;
+}
+
+static inline double greater(double a, double b)
+{
+    return a > b ? a : b;
+}
 
 struct shaped_glyph {
     uint32_t id;
@@ -702,8 +715,8 @@ static bool measure_lines(struct layout *t)
         }
         asc = c->asc > asc ? c->asc : asc;
         desc = c->desc > desc ? c->desc : desc;
-        border_x = fmax(border_x, l->border_x);
-        border_y = fmax(border_y, l->border_y);
+        border_x = greater(border_x, l->border_x);
+        border_y = greater(border_y, l->border_y);
         if (c->cp != '\n')
             scale = 1.0 / 64;
     }
@@ -837,7 +850,7 @@ static void align(struct layout *t, double room)
     double widest = 0, width = 0;
     for (int i = 0; i <= t->n; i++) {
         if (i == t->n || t->cells[i].brk) {
-            widest = fmax(widest, width);
+            widest = greater(widest, width);
             width = 0;
         }
         if (i < t->n && printable(&t->cells[i]))
@@ -874,8 +887,8 @@ static void find_box(struct layout *t)
         const struct ba_cell *c = &t->cells[i];
         if (c->skip)
             continue;
-        t->x0 = fmin(t->x0, c->x / 64.0);
-        t->x1 = fmax(t->x1, (c->x + c->adv_x) / 64.0);
+        t->x0 = lesser(t->x0, c->x / 64.0);
+        t->x1 = greater(t->x1, (c->x + c->adv_x) / 64.0);
     }
 }
 
@@ -981,8 +994,8 @@ static void place_clip(const struct layout *t, struct ba_sprite *sp)
         if (s->explicit) {
             c.x0 = c.x0 > r->set.left ? c.x0 : r->set.left;
             c.y0 = c.y0 > r->set.top ? c.y0 : r->set.top;
-            c.x1 = fmin(c.x1, r->set.left + r->content_w);
-            c.y1 = fmin(c.y1, r->set.top + r->content_h);
+            c.x1 = lesser(c.x1, r->set.left + r->content_w);
+            c.y1 = lesser(c.y1, r->set.top + r->content_h);
         }
     }
     if (s->evt & EVT_VSCROLL) {
@@ -1075,32 +1088,39 @@ static void cover(struct bounds *b, double m[3][3], double x0, double y0, double
         }
         double px = (m[0][0] * x + m[0][1] * y + m[0][2]) / z;
         double py = (m[1][0] * x + m[1][1] * y + m[1][2]) / z;
-        b->x0 = fmin(b->x0, px);
-        b->y0 = fmin(b->y0, py);
-        b->x1 = fmax(b->x1, px);
-        b->y1 = fmax(b->y1, py);
+        b->x0 = lesser(px, b->x0);
+        b->y0 = lesser(py, b->y0);
+        b->x1 = greater(px, b->x1);
+        b->y1 = greater(py, b->y1);
     }
 }
 
-static bool key_int(struct ba_desk *desk, int32_t v)
+struct key {
+    char *v;
+    int n, cap;
+};
+
+static bool key_int(void *vec, int32_t v)
 {
-    if (!ba_vec_reserve(&desk->key, desk->key.n + 4, 1))
+    struct key *key = vec;
+    if (!ba_vec_reserve(key, key->n + 4, 1))
         return false;
-    memcpy(desk->key.v + desk->key.n, &v, 4);
-    desk->key.n += 4;
+    memcpy(key->v + key->n, &v, 4);
+    key->n += 4;
     return true;
 }
 
-static void key_corners(struct ba_desk *desk, double m[3][3], struct ba_rect box, int ox, int oy)
+static void key_corners(void *key, double m[3][3], struct ba_rect box, int ox, int oy,
+                        double steps)
 {
     int xs[2] = {box.x0, box.x1}, ys[2] = {box.y0, box.y1};
     for (int i = 0; i < 4; i++) {
         double x = xs[i & 1], y = ys[i >> 1];
-        double z = fmax(m[2][0] * x + m[2][1] * y + m[2][2], MIN_Z);
+        double z = greater(m[2][0] * x + m[2][1] * y + m[2][2], MIN_Z);
         double px = (m[0][0] * x + m[0][1] * y + m[0][2]) / z - ox;
         double py = (m[1][0] * x + m[1][1] * y + m[1][2]) / z - oy;
-        key_int(desk, lrint(fmin(fmax(px, -1e7), 1e7) * 8));
-        key_int(desk, lrint(fmin(fmax(py, -1e7), 1e7) * 8));
+        key_int(key, lrint(lesser(greater(px, -1e7), 1e7) * steps));
+        key_int(key, lrint(lesser(greater(py, -1e7), 1e7) * steps));
     }
 }
 
@@ -1116,12 +1136,12 @@ static struct ba_stroke *find_stroke(const struct layout *t, const struct ba_loo
     grow[1] = by;
     double dx = ((double) shape->box.x1 - shape->box.x0) / 2 + bx + 64;
     double dy = ((double) shape->box.y1 - shape->box.y0) / 2 + by + 64;
-    double w = 1 / fmax(1 - fabs(m[2][0]) * dx - fabs(m[2][1]) * dy, MIN_Z);
-    double reach = fmax(fabs(m[0][0]) * dx + fabs(m[0][1]) * dy,
+    double w = 1 / greater(1 - fabs(m[2][0]) * dx - fabs(m[2][1]) * dy, MIN_Z);
+    double reach = greater(fabs(m[0][0]) * dx + fabs(m[0][1]) * dy,
                         fabs(m[1][0]) * dx + fabs(m[1][1]) * dy) * w;
     w *= 128;
-    frexp(w * (fmax(fabs(m[0][0]), fabs(m[1][0])) + fabs(m[2][0]) * reach), &ord[0]);
-    frexp(w * (fmax(fabs(m[0][1]), fabs(m[1][1])) + fabs(m[2][1]) * reach), &ord[1]);
+    frexp(w * (greater(fabs(m[0][0]), fabs(m[1][0])) + fabs(m[2][0]) * reach), &ord[0]);
+    frexp(w * (greater(fabs(m[0][1]), fabs(m[1][1])) + fabs(m[2][1]) * reach), &ord[1]);
     bx = ldexp(bx, ord[0]);
     by = ldexp(by, ord[1]);
     if (!(bx < BA_COORD_MAX && by < BA_COORD_MAX))
@@ -1190,8 +1210,8 @@ static double left_edge(const struct ba_shape *s, double m[3][3], double best)
 {
     for (int i = 0; i < s->o.n_pts; i++) {
         double x = s->o.pts[i].x, y = s->o.pts[i].y;
-        double z = fmax(m[2][0] * x + m[2][1] * y + m[2][2], MIN_Z);
-        best = fmin(best, (m[0][0] * x + m[0][1] * y + m[0][2]) / z);
+        double z = greater(m[2][0] * x + m[2][1] * y + m[2][2], MIN_Z);
+        best = lesser((m[0][0] * x + m[0][1] * y + m[0][2]) / z, best);
     }
     return best;
 }
@@ -1213,11 +1233,11 @@ static double pixel_scale(double m[3][3], struct ba_rect box, double sigma)
     double z = 1e9, s = 0;
     for (int i = 0; i < 4; i++) {
         double x = i & 1 ? box.x1 : box.x0, y = i & 2 ? box.y1 : box.y0;
-        z = fmin(z, m[2][0] * x + m[2][1] * y + m[2][2]);
+        z = lesser(z, m[2][0] * x + m[2][1] * y + m[2][2]);
     }
     for (int j = 0; j < 2; j++)
-        s = fmax(s, sqrt(m[0][j] * m[0][j] + m[1][j] * m[1][j]));
-    return s / fmax(z, MIN_Z) / (1 + 0.5 * sigma);
+        s = greater(s, sqrt(m[0][j] * m[0][j] + m[1][j] * m[1][j]));
+    return s / greater(z, MIN_Z) / (1 + 0.5 * sigma);
 }
 
 struct drawer {
@@ -1227,10 +1247,17 @@ struct drawer {
     double dev_x;
     struct ba_draw *cur;
     struct bounds box;
-    struct ba_dvec nudge;
+    struct ba_dvec nudge, drift;
+    double sigma, steps, rim_steps;
+    int want;
     double left;
     int32_t timing;
 };
+
+static struct ba_dvec snap(struct ba_dvec at, double steps)
+{
+    return (struct ba_dvec) {rint(at.x * steps) / steps - at.x, rint(at.y * steps) / steps - at.y};
+}
 
 static bool add_item(struct drawer *d, const struct ba_cell *c, const struct ba_glyph *g)
 {
@@ -1241,7 +1268,7 @@ static bool add_item(struct drawer *d, const struct ba_cell *c, const struct ba_
     int flags = d->cur->filter.flags;
     struct ba_shape *shape = g->shape;
     bool box = flags & MASK_BOX;
-    if (!shape || !shape->valid || (!shape->o.n_pts && !box) || c->cp == '\n')
+    if (!d->want || !shape || !shape->valid || (!shape->o.n_pts && !box) || c->cp == '\n')
         return true;
 
     struct ba_dvec shift = {
@@ -1260,18 +1287,21 @@ static bool add_item(struct drawer *d, const struct ba_cell *c, const struct ba_
         return true;
 
     if (!d->cur->n) {
-        d->nudge = (struct ba_dvec) {rint(center.x * 8) / 8 - center.x,
-                                     rint(center.y * 8) / 8 - center.y};
+        d->nudge = snap(center, d->steps);
         d->cur->x = floor(center.x + d->nudge.x);
         d->cur->y = floor(center.y + d->nudge.y);
+        struct ba_dvec far = snap(center, d->rim_steps);
+        d->cur->rim_x = floor(center.x + far.x);
+        d->cur->rim_y = floor(center.y + far.y);
+        d->drift = (struct ba_dvec) {far.x - d->nudge.x, far.y - d->nudge.y};
     }
     slide(it.fill, d->nudge.x, d->nudge.y);
     if (d->cur->effect == FX_KF)
-        d->left = fmin(d->left, glyph_left(&it));
+        d->left = lesser(glyph_left(&it), d->left);
 
     int ox = d->cur->x, oy = d->cur->y;
-    key_int(desk, shape->id);
-    key_corners(desk, it.fill, shape->box, ox, oy);
+    key_int(&desk->key, shape->id);
+    key_corners(&desk->key, it.fill, shape->box, ox, oy, d->steps);
     double grow[2] = {0, 0};
     if (box) {
         struct sizing z = size_look(t, c->look);
@@ -1280,8 +1310,8 @@ static bool add_item(struct drawer *d, const struct ba_cell *c, const struct ba_
             fx = l->scale_x;
             fy = l->scale_y;
         }
-        double bx = fmax(64, 64 * l->border_x * t->s->border_x / r->par * fx);
-        double by = fmax(64, 64 * l->border_y * t->s->border_y * fy);
+        double bx = greater(64, 64 * l->border_x * t->s->border_x / r->par * fx);
+        double by = greater(64, 64 * l->border_y * t->s->border_y * fy);
         double w = (c->hsp + g->ax) * fx, h = (c->asc + c->desc) * fy;
         scale_matrix(it.edge, base, (w + 2 * bx) / 64, (h + 2 * by) / 64, -bx, -by - c->asc);
         struct ba_dvec skip;
@@ -1289,14 +1319,24 @@ static bool add_item(struct drawer *d, const struct ba_cell *c, const struct ba_
         if (!center_matrix(it.edge, unit, &skip))
             return true;
         slide(it.edge, d->nudge.x, d->nudge.y);
-        key_corners(desk, it.edge, unit, ox, oy);
+        key_corners(&desk->key, it.edge, unit, ox, oy, d->steps);
         cover(&d->box, it.edge, 0, 0, 64, 64);
     } else if (flags & MASK_BORDER) {
         int ord[2];
         it.stroke = find_stroke(t, l, c, shape, it.fill, grow, ord);
+        uint32_t id = it.stroke ? it.stroke->id : 0;
+        double rim[3][3];
+        memcpy(rim, it.fill, sizeof(rim));
+        slide(rim, d->drift.x, d->drift.y);
         if (it.stroke)
-            scale_matrix(it.edge, it.fill, ldexp(1, -ord[0]), ldexp(1, -ord[1]), 0, 0);
-        key_int(desk, it.stroke ? it.stroke->id : 0);
+            scale_matrix(it.edge, rim, ldexp(1, -ord[0]), ldexp(1, -ord[1]), 0, 0);
+        key_int(&desk->key, id);
+        if (d->rim_steps < 8) {
+            key_int(&desk->rim_key, shape->id);
+            key_int(&desk->rim_key, id);
+            key_corners(&desk->rim_key, rim, shape->box, d->cur->rim_x, d->cur->rim_y,
+                        d->rim_steps);
+        }
     }
     cover(&d->box, it.fill, shape->box.x0 - grow[0], shape->box.y0 - grow[1],
           shape->box.x1 + grow[0], shape->box.y1 + grow[1]);
@@ -1306,6 +1346,11 @@ static bool add_item(struct drawer *d, const struct ba_cell *c, const struct ba_
     *slot = it;
     d->cur->n++;
     return true;
+}
+
+static int grid(double v)
+{
+    return floor(v / CROP_GRID) * CROP_GRID;
 }
 
 static bool fit_crop(struct drawer *d)
@@ -1319,24 +1364,30 @@ static bool fit_crop(struct drawer *d)
     if (!d->sp->clip_inverse)
         see = d->sp->clip;
     struct bounds b = d->box;
-    if (b.x0 - pad_x + fmin(sx, 0) >= see.x1 || b.x1 + pad_x + fmax(sx, 0) <= see.x0)
+    if (b.x0 - pad_x + lesser(sx, 0) >= see.x1 || b.x1 + pad_x + greater(sx, 0) <= see.x0)
         return false;
     if (!d->sp->collides &&
-        (b.y0 - pad_y + fmin(sy, 0) >= see.y1 || b.y1 + pad_y + fmax(sy, 0) <= see.y0))
+        (b.y0 - pad_y + lesser(sy, 0) >= see.y1 || b.y1 + pad_y + greater(sy, 0) <= see.y0))
         return false;
     w->crop = (struct ba_rect) {-(1 << 20), -(1 << 20), 1 << 20, 1 << 20};
-    if (b.x1 - b.x0 < r->width * 1.5 + 64 && b.y1 - b.y0 < r->height * 1.5 + 64)
+    struct bounds on = {
+        -pad_x - greater(sx, 0), -pad_y - greater(sy, 0),
+        r->width + pad_x - lesser(sx, 0), r->height + pad_y - lesser(sy, 0),
+    };
+    double wide = lesser(b.x1, on.x1) - greater(b.x0, on.x0);
+    double tall = lesser(b.y1, on.y1) - greater(b.y0, on.y0);
+    if (d->sp->collides ? tall < r->height * 1.5 + 64 && wide < r->width * 1.5 + 64 :
+        wide * tall > WORTH_CROP * (b.x1 - b.x0) * (b.y1 - b.y0))
         return true;
-    w->crop.x0 = floor(-pad_x - fmax(sx, 0)) - w->x;
-    w->crop.y0 = floor(-pad_y - fmax(sy, 0)) - w->y;
-    w->crop.x1 = ceil(r->width + pad_x - fmin(sx, 0)) - w->x;
-    w->crop.y1 = ceil(r->height + pad_y - fmin(sy, 0)) - w->y;
+    w->crop.x0 = grid(on.x0 - w->x);
+    w->crop.y0 = grid(on.y0 - w->y);
+    w->crop.x1 = grid(on.x1 - w->x) + CROP_GRID;
+    w->crop.y1 = grid(on.y1 - w->y) + CROP_GRID;
     return true;
 }
 
-static void pick_lods(struct ba_desk *desk, const struct ba_draw *w)
+static void pick_lods(struct ba_desk *desk, const struct ba_draw *w, double sigma)
 {
-    double sigma = fmin(blur_sigma(w->filter.blur_x), blur_sigma(w->filter.blur_y));
     bool sharp = (w->filter.flags & (MASK_BORDER | MASK_BOX)) == MASK_BORDER;
     for (int i = 0; i < w->n; i++) {
         struct ba_item *it = &desk->items.v[w->first + i];
@@ -1345,12 +1396,22 @@ static void pick_lods(struct ba_desk *desk, const struct ba_draw *w)
         if (!it->stroke)
             continue;
         scale = pixel_scale(it->fill, it->shape->box, sigma);
-        scale /= fmin(it->stroke->sx, it->stroke->sy);
+        scale /= lesser(it->stroke->sx, it->stroke->sy);
         for (int k = 0; k < 2; k++) {
             if (!it->stroke->ready || it->stroke->o[k].n_pts)
                 it->edge_lod[k] = ba_find_lod(desk, it->stroke->id, k, &it->stroke->o[k], scale);
         }
     }
+}
+
+static void find_rim(ASS_Renderer *r, struct ba_desk *desk, struct ba_draw *w)
+{
+    key_int(&desk->rim_key, w->filter.be);
+    key_int(&desk->rim_key, w->filter.blur_x);
+    key_int(&desk->rim_key, w->filter.blur_y);
+    w->rim = ba_map_get(&r->rims, desk->rim_key.v, desk->rim_key.n, r->frame, &w->fresh_rim);
+    if (w->fresh_rim)
+        ba_map_publish(&r->rims, w->rim);
 }
 
 static void finish_draw(struct drawer *d)
@@ -1361,7 +1422,7 @@ static void finish_draw(struct drawer *d)
     if (!w)
         return;
     if (desk->ahead)
-        pick_lods(desk, w);
+        pick_lods(desk, w, d->sigma);
     if (!w->n || desk->ahead || !fit_crop(d)) {
         desk->items.n = w->first;
         desk->draws.n--;
@@ -1369,23 +1430,38 @@ static void finish_draw(struct drawer *d)
     }
     if (w->effect == FX_KF)
         w->brk = lround(d->left + d->timing / 64.0 * r->par);
-    bool seen = w->effect || (w->c[0] & 0xff) != 0xff;
-    int want = seen | ((w->c[2] & 0xff) != 0xff) << 1 | ((w->c[3] & 0xff) != 0xff) << 2;
-    key_int(desk, want);
+    key_int(&desk->key, d->want);
     for (size_t i = 0; i < sizeof(w->filter) / 4; i++)
-        key_int(desk, ((int *) &w->filter)[i]);
-    if (w->crop.x0 != -(1 << 20)) {
+        key_int(&desk->key, ((int *) &w->filter)[i]);
+    bool whole = w->crop.x0 == -(1 << 20);
+    if (!whole) {
         for (int i = 0; i < 4; i++)
-            key_int(desk, ((int *) &w->crop)[i]);
+            key_int(&desk->key, ((int *) &w->crop)[i]);
     }
     bool fresh;
     w->mask = ba_map_get(&r->masks, desk->key.v, desk->key.n, r->frame, &fresh);
     if (fresh) {
-        pick_lods(desk, w);
+        pick_lods(desk, w, d->sigma);
         w->mask->id = ba_new_id(r);
         w->fresh = true;
         ba_map_publish(&r->masks, w->mask);
+        if (whole && desk->rim_key.n && (d->want & 6) && !r->want_scene)
+            find_rim(r, desk, w);
     }
+}
+
+static double soft_steps(double sigma)
+{
+    double steps = 1;
+    while (steps < 8 && sigma * steps < SIGMA_STEPS)
+        steps *= 2;
+    return steps;
+}
+
+static int seen_parts(const struct ba_draw *w)
+{
+    bool fill = w->effect || (w->c[0] & 0xff) != 0xff;
+    return fill | ((w->c[2] & 0xff) != 0xff) << 1 | ((w->c[3] & 0xff) != 0xff) << 2;
 }
 
 static bool start_draw(struct drawer *d, const struct ba_cell *c)
@@ -1413,7 +1489,15 @@ static bool start_draw(struct drawer *d, const struct ba_cell *c)
     d->box = (struct bounds) {1e9, 1e9, -1e9, -1e9};
     d->left = 1e9;
     d->timing = c->timing;
-    desk->key.n = 0;
+    int flags = d->cur->filter.flags;
+    const struct ba_filter *f = &d->cur->filter;
+    d->sigma = blur_sigma(f->blur_x < f->blur_y ? f->blur_x : f->blur_y);
+    double steps = soft_steps(d->sigma);
+    bool sharp = (flags & MASK_BORDER) && !(flags & MASK_BOX);
+    d->steps = sharp ? 8 : steps;
+    d->rim_steps = sharp ? steps : d->steps;
+    d->want = desk->ahead ? 7 : seen_parts(d->cur);
+    desk->key.n = desk->rim_key.n = 0;
     return true;
 }
 
@@ -1464,7 +1548,7 @@ static void find_clip_mask(struct layout *t, struct ba_sprite *sp)
         return;
     double k = drawing_unit(s->vclip_scale) / 64;
     if (desk->ahead) {
-        ba_find_lod(desk, shape->id, 0, &shape->o, fmax(s->screen_x * k, s->screen_y * k));
+        ba_find_lod(desk, shape->id, 0, &shape->o, greater(s->screen_x * k, s->screen_y * k));
         return;
     }
     struct {
@@ -1481,7 +1565,7 @@ static void find_clip_mask(struct layout *t, struct ba_sprite *sp)
     if (!fresh)
         return;
     m->id = ba_new_id(r);
-    m->lod = ba_find_lod(desk, shape->id, 0, &shape->o, fmax(key.sx, key.sy));
+    m->lod = ba_find_lod(desk, shape->id, 0, &shape->o, greater(key.sx, key.sy));
     m->m[0][0] = key.sx;
     m->m[1][1] = key.sy;
     m->m[0][2] = key.left;
@@ -1490,10 +1574,35 @@ static void find_clip_mask(struct layout *t, struct ba_sprite *sp)
     ba_map_publish(&r->clips, m);
 }
 
+static bool unseen(const struct ba_eval *s)
+{
+    const struct ba_desk *desk = s->desk;
+    if (desk->ahead || s->collides || s->look.border_style == 4)
+        return false;
+    for (int i = 0; i < desk->looks.n; i++) {
+        const struct ba_look *l = &desk->looks.v[i];
+        if (l->fade >= 255)
+            continue;
+        if ((l->c[0] & l->c[2] & l->c[3] & 0xff) != 0xff)
+            return false;
+    }
+    for (int i = 0; i < desk->cells.n; i++) {
+        if (desk->cells.v[i].effect)
+            return false;
+    }
+    return true;
+}
+
 bool ba_layout_event(struct ba_eval *s)
 {
     ASS_Renderer *r = s->r;
     struct ba_desk *desk = s->desk;
+    if (unseen(s)) {
+        struct ba_sprite *none = ba_push(&desk->sprites);
+        if (none)
+            *none = (struct ba_sprite) {.first = desk->draws.n, .dir = 1};
+        return none;
+    }
     struct layout t = {.r = r, .desk = desk, .s = s, .cells = desk->cells.v, .n = desk->cells.n};
     t.whole_text = s->encoding == -1 ||
                    (r->track->parser_priv->features & 1u << ASS_FEATURE_WHOLE_TEXT_LAYOUT);

@@ -110,6 +110,10 @@ struct ba_mask {
     int shadow_dx, shadow_dy;
 };
 
+struct ba_rim {
+    struct ba_bitmap b;
+};
+
 struct ba_filter {
     int flags, be, blur_x, blur_y, shadow_x, shadow_y;
 };
@@ -124,6 +128,9 @@ struct ba_draw {
     int x, y;
     struct ba_rect crop;
     struct ba_mask *mask;
+    struct ba_rim *rim;
+    int rim_x, rim_y;
+    bool fresh_rim;
 };
 
 struct ba_clip_mask {
@@ -211,6 +218,7 @@ struct ba_desk {
     BA_VEC(int) order;
     BA_VEC(char) breaks;
     BA_VEC(char) key;
+    BA_VEC(char) rim_key;
 
     BA_VEC(struct ba_item) items;
     BA_VEC(struct ba_draw) draws;
@@ -235,7 +243,7 @@ struct ass_renderer {
     uint32_t frame;
     uint32_t next_id;
 
-    struct ba_map shapes, strokes, lods, shaped, masks, clips, clipped, fonts_by_name, glyph_ids, programs;
+    struct ba_map shapes, strokes, lods, shaped, masks, rims, clips, clipped, fonts_by_name, glyph_ids, programs;
     size_t mask_limit, mask_bytes, stamp_bytes;
     uint32_t shape_limit;
     bool stale, stale_fonts;
@@ -254,7 +262,7 @@ struct ass_renderer {
     BA_VEC(struct ba_sprite) sprites;
     BA_VEC(struct ba_stroke *) stroke_jobs;
     BA_VEC(struct ba_lod *) lod_jobs;
-    BA_VEC(int) mask_jobs;
+    BA_VEC(int) mask_jobs, rim_jobs;
     BA_VEC(struct ba_clip_mask *) clip_jobs;
     BA_VEC(struct ba_clipped *) cut_jobs;
     BA_VEC(int) active;
