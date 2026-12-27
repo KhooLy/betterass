@@ -5,9 +5,10 @@
 #include "sys.h"
 
 #define ALIGN 64
-#define SMALLEST 16
+#define SMALLEST 9
+#define PAGED ((size_t) 1 << 16)
 #define STEPS 4
-#define CLASSES (12 * STEPS)
+#define CLASSES (19 * STEPS)
 #define ROOMIER 3
 #define MOST ((size_t) 96 << 20)
 
@@ -30,12 +31,27 @@ static size_t class_size(int c)
 
 static int class_of(size_t size)
 {
-    if (size < (size_t) 1 << SMALLEST || size > class_size(CLASSES - 1))
+    if (size > class_size(CLASSES - 1))
         return -1;
     int c = 0;
+    while (class_size(c + STEPS) <= size)
+        c += STEPS;
     while (class_size(c) < size)
         c++;
     return c;
+}
+
+static void *get_room(size_t size)
+{
+    return size < PAGED ? ba_aligned_alloc(ALIGN, size) : ba_pages_alloc(size);
+}
+
+static void free_room(void *px, size_t size)
+{
+    if (size < PAGED)
+        ba_aligned_free(px);
+    else
+        ba_pages_free(px, size);
 }
 
 static struct spare *take(int c)
@@ -53,7 +69,7 @@ static struct spare *take(int c)
 static void release(int c, int n)
 {
     while (n-- > 0)
-        ba_pages_free(take(c), class_size(c));
+        free_room(take(c), class_size(c));
 }
 
 void ba_spare_open(void)
@@ -95,7 +111,7 @@ uint8_t *ba_spare_get(size_t size, size_t *room)
     struct spare *s = take(fit);
     pthread_mutex_unlock(&spares.lock);
     *room = class_size(s ? fit : c);
-    return s ? (uint8_t *) s : ba_pages_alloc(*room);
+    return s ? (uint8_t *) s : get_room(*room);
 }
 
 void ba_spare_put(uint8_t *px, size_t room)
@@ -116,5 +132,5 @@ void ba_spare_put(uint8_t *px, size_t room)
     }
     pthread_mutex_unlock(&spares.lock);
     if (!keep)
-        ba_pages_free(px, class_size(c));
+        free_room(px, class_size(c));
 }
