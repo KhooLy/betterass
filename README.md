@@ -47,22 +47,24 @@ Milliseconds per frame, average / 99th percentile, lower is better. A frame at 2
 
 | Script | libass 0.17.5 | betterass, CPU | betterass, GPU: CPU time |
 | --- | --- | --- | --- |
-| FSF, 1080p | 7.92 / 14.2 | 2.13 / 4.5 | 1.41 / 3.2 |
-| Apothecary Diaries, 1080p | 13.99 / 23.8 | 1.76 / 2.9 | 1.33 / 2.9 |
-| Kaguya, 1080p | 4.34 / 16.5 | 1.12 / 3.4 | 0.66 / 3.0 |
-| Kaguya, 4K | 11.84 / 47.4 | 4.22 / 14.6 | 0.69 / 3.7 |
+| FSF, 1080p | 13.15 / 22.6 | 2.39 / 4.5 | 2.17 / 4.8 |
+| Apothecary Diaries, 1080p | 22.50 / 37.9 | 1.91 / 3.1 | 1.96 / 4.1 |
+| Kaguya, 1080p | 6.98 / 26.0 | 1.38 / 4.7 | 0.49 / 3.6 |
+| Kaguya, 4K | 19.64 / 79.2 | 2.79 / 11.2 | 0.48 / 4.1 |
 
-The last column is what the CPU spends when the GPU draws. Waiting for the GPU to finish as well, the averages are 1.61, 1.51, 1.55 and 2.01 ms.
+The last column is what the CPU spends when the GPU draws. Waiting for the GPU to finish as well, the averages are 2.44, 2.15, 1.49 and 1.88 ms.
+
+On a single thread betterass averages 7.18, 6.12, 3.62 and 7.74 ms.
 
 Memory after 30 to 45 seconds of a heavy scene, script and fonts included. GPU memory is not counted.
 
 | Script | libass 0.17.5 | betterass, CPU | betterass, GPU |
 | --- | --- | --- | --- |
-| FSF, 1080p | 264 MB | 225 MB | 179 MB |
-| Apothecary Diaries, 1080p | 213 MB | 174 MB | 180 MB |
-| Kaguya, 4K | 468 MB | 315 MB | 117 MB |
+| FSF, 1080p | 258 MB | 230 MB | 159 MB |
+| Apothecary Diaries, 1080p | 213 MB | 175 MB | 169 MB |
+| Kaguya, 4K | 460 MB | 467 MB | 84 MB |
 
-Measured on an i7-13620H and an RTX 4060 laptop GPU. betterass uses 4 threads here, libass renders on one.
+Measured on an i7-13620H and an RTX 4060 laptop GPU, with turbo boost off (2.4 GHz). betterass uses 4 threads here, libass renders on one.
 
 The Pop Team Epic release where every pixel of the 1080p video is a subtitle plays in real time, with no late subtitle frames, at about 0.8 of a CPU core for the subtitles.
 
