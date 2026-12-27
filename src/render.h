@@ -342,8 +342,8 @@ struct ass_renderer {
     uint32_t trimmed;
 
     uint64_t ahead_for;
-    int ahead_at, ahead_done;
-    double ahead_until;
+    int ahead_at, ahead_done, ahead_share;
+    double ahead_until, idle_until, frame_ms, usual_ms;
     bool stateless, history_dependent;
     unsigned round;
     BA_VEC(struct render_priv) slots;

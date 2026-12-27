@@ -10,9 +10,14 @@
 
 #define SHAPE_LIMIT 20000
 #define MASK_LIMIT ((size_t) 160 << 20)
-#define AHEAD_MS 250
-#define AHEAD_BUDGET 0.6
-#define FRAME_BUDGET 2.5
+#define AHEAD_MS 500
+#define AHEAD_SHARE 0.2
+#define IDLE_SHARE 0.015
+#define FRAME_SHARE 0.8
+#define SOON 5
+#define LEAST_AHEAD 4
+#define HEAVY 1.5
+#define LIGHT_SHARE 0.06
 #define PROGRAM_LIMIT 20000
 #define KEEP_FRAMES 16
 #define KEEP_BRIEF 2
@@ -404,7 +409,8 @@ static void clear_desks(ASS_Renderer *r, bool ahead)
 static void prepare_event(void *ctx, int i, int worker)
 {
     ASS_Renderer *r = ctx;
-    if (ba_clock_ms() > r->ahead_until)
+    double now = ba_clock_ms();
+    if (now > r->ahead_until || (i >= r->ahead_share && now > r->idle_until))
         return;
     __atomic_add_fetch(&r->ahead_done, 1, __ATOMIC_RELAXED);
     ASS_Event *e = &r->track->events[r->track->parser_priv->index.order[r->ahead_at + i]];
@@ -431,10 +437,21 @@ static void prepare_ahead(ASS_Renderer *r, double began)
     r->ahead_for = x->generation;
     if (r->ahead_at < from || r->ahead_at > to)
         r->ahead_at = from;
-    double now = ba_clock_ms(), room = FRAME_BUDGET - (now - began);
-    if (r->ahead_at == to || room <= 0)
+    double step = r->frame_ms, now = ba_clock_ms();
+    double spent = now - began, room = FRAME_SHARE * step - spent, most = AHEAD_SHARE * step;
+    if (!r->usual_ms)
+        r->usual_ms = spent;
+    bool heavy = spent > HEAVY * r->usual_ms && spent > LIGHT_SHARE * step;
+    r->usual_ms += (spent - r->usual_ms) / 16;
+    if (r->ahead_at == to || room <= 0 || heavy)
         return;
-    r->ahead_until = now + (room < AHEAD_BUDGET ? room : AHEAD_BUDGET);
+    int share = ceil((to - r->ahead_at) * 2 * step / AHEAD_MS);
+    int due = ba_index_started(x, r->track, r->now + SOON * step) - r->ahead_at;
+    share = share < due ? due : share;
+    share = share < LEAST_AHEAD ? LEAST_AHEAD : share;
+    r->ahead_share = share;
+    r->idle_until = now + IDLE_SHARE * step;
+    r->ahead_until = now + (room < most ? room : most);
     r->ahead_done = 0;
     clear_desks(r, true);
     ba_pool_run(r->pool, prepare_event, r, to - r->ahead_at);
@@ -978,7 +995,8 @@ static void sweep_map(void *ctx, int i, int worker)
         &r->shapes, &r->strokes, &r->lods, &r->shaped, &r->programs,
     };
     if (i < COUNTED) {
-        s->freed[i] = ba_map_tidy_brief(maps[i], r->frame, s->age, KEEP_BRIEF, 2);
+        uint32_t brief = maps[i] == &r->letters ? s->age : KEEP_BRIEF;
+        s->freed[i] = ba_map_tidy_brief(maps[i], r->frame, s->age, brief, 2);
         return;
     }
     uint32_t limit = maps[i] == &r->programs ? PROGRAM_LIMIT : r->shape_limit, n = maps[i]->n;
@@ -1085,6 +1103,8 @@ static bool start_frame(ASS_Renderer *r, ASS_Track *track, long long now)
         !track->n_events)
         return false;
     r->track = track;
+    if (now > r->now && now - r->now <= 100)
+        r->frame_ms += (now - r->now - r->frame_ms) / 4;
     r->now = now;
     ba_track_defaults(track);
     if (r->lib->n_fonts != r->n_library_fonts) {
@@ -1176,6 +1196,7 @@ ASS_Renderer *ass_renderer_init(ASS_Library *lib)
     r->set.shaper = ASS_SHAPING_COMPLEX;
     r->shape_limit = SHAPE_LIMIT;
     r->mask_limit = MASK_LIMIT;
+    r->frame_ms = 1000 / 24.0;
     int cpus = ba_cpus();
     r->threads = r->pool_threads = 1;
     ass_set_threads(r, cpus < 4 ? cpus : 4);
