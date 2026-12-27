@@ -61,7 +61,8 @@ link_args = cc.get_supported_link_arguments('-Wl,--version-script=' + map)
 
 all_inc = [inc, include_directories('src')]
 neon = host_machine.cpu_family() == 'arm' ? ['-funsafe-math-optimizations'] : []
-kernels = static_library('kernels', 'src/path.c', 'src/raster.c', include_directories: all_inc,
+kernels = static_library('kernels', 'src/path.c', 'src/raster.c', 'src/stamp.c',
+    include_directories: all_inc,
     dependencies: deps, c_args: flags + neon)
 
 betterass = library(name,

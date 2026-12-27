@@ -57,8 +57,10 @@ static inline bool ba_bitmap_empty(const struct ba_bitmap *b)
 bool ba_bitmap_alloc(struct ba_bitmap *b, int x, int y, int w, int h);
 void ba_bitmap_free(struct ba_bitmap *b);
 struct ba_soft ba_soft(double var_x, double var_y, int be);
+struct ba_rect ba_soft_crop(struct ba_rect crop, const struct ba_soft *soft);
 bool ba_raster_soft(struct ba_scratch *s, struct ba_bitmap *b, struct ba_rect crop,
                     const struct ba_soft *soft);
+void ba_path_bounds(const struct ba_path *p, float box[4]);
 bool ba_raster(struct ba_scratch *s, struct ba_bitmap *b, struct ba_rect crop);
 bool ba_bitmap_within(const struct ba_bitmap *a, const struct ba_bitmap *b, int slack);
 void ba_bitmap_max(struct ba_bitmap *dst, const struct ba_bitmap *src);

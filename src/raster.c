@@ -448,7 +448,7 @@ KERNEL("avx2", void, extent, (const float *v, int n, float *low, float *high), (
     }
 }
 
-static void path_bounds(const struct ba_path *p, float b[4])
+void ba_path_bounds(const struct ba_path *p, float b[4])
 {
     extent(p->x, p->n, &b[0], &b[2]);
     extent(p->y, p->n, &b[1], &b[3]);
@@ -457,7 +457,7 @@ static void path_bounds(const struct ba_path *p, float b[4])
 bool ba_raster(struct ba_scratch *s, struct ba_bitmap *b, struct ba_rect crop)
 {
     float at[4];
-    path_bounds(&s->path, at);
+    ba_path_bounds(&s->path, at);
     int x0 = floorf(greater(at[0], crop.x0)), y0 = floorf(greater(at[1], crop.y0));
     int x1 = ceilf(lesser(at[2], crop.x1)), y1 = ceilf(lesser(at[3], crop.y1));
     if (x0 >= x1 || y0 >= y1)
@@ -1109,6 +1109,15 @@ KERNEL("avx2", void, scale_by, (float *v, float k, int n), (v, k, n))
         v[i] *= k;
 }
 
+struct ba_rect ba_soft_crop(struct ba_rect crop, const struct ba_soft *soft)
+{
+    int lx = soft->level_x, ly = soft->level_y;
+    return (struct ba_rect) {
+        crop.x0 >> lx, crop.y0 >> ly,
+        (crop.x1 + (1 << lx) - 1) >> lx, (crop.y1 + (1 << ly) - 1) >> ly,
+    };
+}
+
 bool ba_raster_soft(struct ba_scratch *s, struct ba_bitmap *b, struct ba_rect crop,
                     const struct ba_soft *soft)
 {
@@ -1117,11 +1126,7 @@ bool ba_raster_soft(struct ba_scratch *s, struct ba_bitmap *b, struct ba_rect cr
         scale_by(s->path.x, 1.0f / (1 << lx), s->path.n);
     if (ly)
         scale_by(s->path.y, 1.0f / (1 << ly), s->path.n);
-    crop.x0 = crop.x0 >> lx;
-    crop.y0 = crop.y0 >> ly;
-    crop.x1 = (crop.x1 + (1 << lx) - 1) >> lx;
-    crop.y1 = (crop.y1 + (1 << ly) - 1) >> ly;
-    return ba_raster(s, b, crop);
+    return ba_raster(s, b, ba_soft_crop(crop, soft));
 }
 
 bool ba_bitmap_blur(struct ba_scratch *s, struct ba_bitmap *b, const struct ba_soft *soft)

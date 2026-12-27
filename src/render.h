@@ -4,6 +4,7 @@
 #include "map.h"
 #include "pool.h"
 #include "raster.h"
+#include "stamp.h"
 #include "sheet.h"
 #include "sketch.h"
 
@@ -81,10 +82,16 @@ struct ba_dline {
     double asc, desc;
 };
 
+#define BA_STAMPS 4
+
 struct ba_lod {
     struct ba_path path;
     const struct ba_outline *src;
     double scale;
+    float box[4];
+    struct ba_stamp stamps[BA_STAMPS];
+    size_t *held;
+    int uses;
     bool ready;
 };
 
@@ -229,7 +236,7 @@ struct ass_renderer {
     uint32_t next_id;
 
     struct ba_map shapes, strokes, lods, shaped, masks, clips, clipped, fonts_by_name, glyph_ids, programs;
-    size_t mask_limit, mask_bytes;
+    size_t mask_limit, mask_bytes, stamp_bytes;
     uint32_t shape_limit;
     bool stale, stale_fonts;
     int n_library_fonts;
