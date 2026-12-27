@@ -38,6 +38,12 @@ static void update_font(struct ba_eval *s)
 
     ASS_Renderer *r = s->r;
     struct ba_desk *desk = s->desk;
+    if (desk->last_font.frame == r->frame && desk->last_font.family == s->family &&
+        desk->last_font.len == s->family_len && desk->last_font.bold == (int) bold &&
+        desk->last_font.italic == (int) italic) {
+        s->look.font = desk->last_font.font;
+        return;
+    }
     desk->key.n = 0;
     if (!ba_vec_reserve(&desk->key, s->family_len + 8, 1))
         return;
@@ -54,6 +60,12 @@ static void update_font(struct ba_eval *s)
         ba_map_publish(&r->fonts_by_name, slot);
     }
     s->look.font = slot ? *slot : NULL;
+    desk->last_font.family = s->family;
+    desk->last_font.len = s->family_len;
+    desk->last_font.bold = bold;
+    desk->last_font.italic = italic;
+    desk->last_font.font = s->look.font;
+    desk->last_font.frame = r->frame;
 }
 
 static void mix_style(struct ba_eval *s, ASS_Style *from)
@@ -223,6 +235,12 @@ static uint32_t swap(uint32_t v)
 
 static void mix_color(uint32_t *c, uint32_t to, double k)
 {
+    if (k == 0)
+        return;
+    if (k == 1) {
+        *c = (to & 0xffffff00) | (*c & 0xff);
+        return;
+    }
     uint32_t a = swap(*c), b = swap(to), out = 0;
     for (uint32_t m = 0xff; m <= 0xff0000; m <<= 8)
         out |= ba_dtoi32((1 - k) * (a & m) + (b & m) * k) & m;

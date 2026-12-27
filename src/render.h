@@ -219,6 +219,12 @@ struct ba_desk {
     BA_VEC(char) breaks;
     BA_VEC(char) key;
     BA_VEC(char) rim_key;
+    struct {
+        const char *family;
+        int len, bold, italic;
+        uint32_t frame;
+        struct ba_font *font;
+    } last_font;
 
     BA_VEC(struct ba_item) items;
     BA_VEC(struct ba_draw) draws;
