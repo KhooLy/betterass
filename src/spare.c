@@ -1,5 +1,6 @@
 #include <pthread.h>
 #include <stdbool.h>
+#include <stdlib.h>
 
 #include "spare.h"
 #include "sys.h"
@@ -12,14 +13,10 @@
 #define ROOMIER 3
 #define MOST ((size_t) 96 << 20)
 
-struct spare {
-    struct spare *next;
-};
-
 static struct {
     pthread_mutex_t lock;
-    struct spare *list[CLASSES];
-    int n[CLASSES], idle[CLASSES];
+    void **list[CLASSES];
+    int n[CLASSES], cap[CLASSES], idle[CLASSES];
     size_t held;
     int users;
 } spares = {.lock = PTHREAD_MUTEX_INITIALIZER};
@@ -54,16 +51,15 @@ static void free_room(void *px, size_t size)
         ba_pages_free(px, size);
 }
 
-static struct spare *take(int c)
+static void *take(int c)
 {
-    struct spare *s = spares.list[c];
-    if (!s)
+    if (!spares.n[c])
         return NULL;
-    spares.list[c] = s->next;
+    void *px = spares.list[c][--spares.n[c]];
     spares.held -= class_size(c);
-    if (--spares.n[c] < spares.idle[c])
+    if (spares.n[c] < spares.idle[c])
         spares.idle[c] = spares.n[c];
-    return s;
+    return px;
 }
 
 static void release(int c, int n)
@@ -83,8 +79,12 @@ void ba_spare_close(void)
 {
     pthread_mutex_lock(&spares.lock);
     if (!--spares.users) {
-        for (int c = 0; c < CLASSES; c++)
+        for (int c = 0; c < CLASSES; c++) {
             release(c, spares.n[c]);
+            free(spares.list[c]);
+            spares.list[c] = NULL;
+            spares.cap[c] = 0;
+        }
     }
     pthread_mutex_unlock(&spares.lock);
 }
@@ -106,12 +106,25 @@ uint8_t *ba_spare_get(size_t size, size_t *room)
     if (c < 0)
         return ba_aligned_alloc(ALIGN, size);
     pthread_mutex_lock(&spares.lock);
-    while (fit < CLASSES - 1 && fit < c + ROOMIER && !spares.list[fit])
+    while (fit < CLASSES - 1 && fit < c + ROOMIER && !spares.n[fit])
         fit++;
-    struct spare *s = take(fit);
+    uint8_t *px = take(fit);
     pthread_mutex_unlock(&spares.lock);
-    *room = class_size(s ? fit : c);
-    return s ? (uint8_t *) s : get_room(*room);
+    *room = class_size(px ? fit : c);
+    return px ? px : get_room(*room);
+}
+
+static bool fits(int c)
+{
+    if (spares.n[c] < spares.cap[c])
+        return true;
+    int cap = spares.cap[c] ? 2 * spares.cap[c] : 64;
+    void **v = realloc(spares.list[c], cap * sizeof(*v));
+    if (!v)
+        return false;
+    spares.list[c] = v;
+    spares.cap[c] = cap;
+    return true;
 }
 
 void ba_spare_put(uint8_t *px, size_t room)
@@ -122,12 +135,9 @@ void ba_spare_put(uint8_t *px, size_t room)
         return;
     }
     pthread_mutex_lock(&spares.lock);
-    bool keep = spares.users && spares.held + class_size(c) <= MOST;
+    bool keep = spares.users && spares.held + class_size(c) <= MOST && fits(c);
     if (keep) {
-        struct spare *s = (struct spare *) px;
-        s->next = spares.list[c];
-        spares.list[c] = s;
-        spares.n[c]++;
+        spares.list[c][spares.n[c]++] = px;
         spares.held += class_size(c);
     }
     pthread_mutex_unlock(&spares.lock);
