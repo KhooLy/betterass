@@ -702,6 +702,7 @@ INLINE void weigh(uint16_t *restrict d, const uint16_t *const *at, const uint16_
     const uint16_t *const *a = at, *const *b = at;
     uint16_t bias = (r + 1) / 2, mid = w[0];
     int t = r & 1 ? 1 : 2;
+    n = align_up(n, 32);
     if (r & 1) {
         const uint16_t *restrict c = at[0], *restrict a1 = a[-1], *restrict b1 = b[1];
         for (int i = 0; i < n; i++)
@@ -880,6 +881,7 @@ struct image {
     int x, y, w, h;
 };
 
+#define LANE 32
 #define BLOCK 64
 #define STRIP 512
 #define ROW (STRIP + 128)
@@ -983,7 +985,7 @@ INLINE void down(const struct strip *s, int y, int from, int n, bool still)
         v = sum;
     }
     if (s->out)
-        narrow(s->out->px + (size_t) y * s->out->stride + s->x + from, v, n);
+        narrow(s->out->px + (size_t) y * s->out->stride + s->x + from, v, align_up(n, LANE));
     else
         memcpy(plane_row(s->b->p, y) + s->x + from, v, 2 * n);
 }
@@ -1078,7 +1080,7 @@ static bool convolve(struct blur *b, const struct image *in, double var_x, doubl
         .w = w, .h = h, .track = (size_t) w * h >= TRACK_FROM,
     };
     for (; strip.x < w; strip.x += STRIP) {
-        strip.n = w - strip.x < STRIP ? w - strip.x : STRIP;
+        strip.n = align_up(w - strip.x < STRIP ? w - strip.x : STRIP, LANE);
         strip.blocks = (strip.n + BLOCK - 1) / BLOCK;
         filter_strip(&strip);
     }
