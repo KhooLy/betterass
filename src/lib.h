@@ -51,15 +51,18 @@ struct parser_priv {
     int n_fields;
 
     unsigned generation;
+    struct ba_unpacker *unpacker;
 };
 
 struct render_priv {
     int top, height, left, width;
     unsigned round;
+    struct ba_sheet *sheet;
 };
 
 void ba_msg(ASS_Library *lib, int level, const char *fmt, ...);
 int ba_casecmp(const char *a, const char *b);
 int ba_ncasecmp(const char *a, const char *b, size_t n);
 int ba_numpad_align(int v);
+void ba_unmark_seen(ASS_Track *track, int id);
 void ba_track_defaults(ASS_Track *track);

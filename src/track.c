@@ -10,6 +10,7 @@
 #endif
 
 #include "lib.h"
+#include "sheet.h"
 #include "num.h"
 
 enum {
@@ -249,6 +250,8 @@ void ass_free_event(ASS_Track *track, int eid)
     free(event->Name);
     free(event->Effect);
     free(event->Text);
+    if (ba_sheet_of(event))
+        ba_sheet_drop(track, ba_sheet_of(event));
     free(event->render_priv);
     track->parser_priv->generation++;
 }
@@ -310,6 +313,7 @@ void ass_free_track(ASS_Track *track)
 {
     if (!track)
         return;
+    ba_sheets_stop(track);
     for (int i = 0; i < track->n_styles; i++)
         ass_free_style(track, i);
     for (int i = 0; i < track->n_events; i++)
@@ -372,6 +376,8 @@ static bool parse_event(ASS_Track *track, ASS_Event *event, char *p, int skip)
                 len--;
             event->Text = strndup(p, len);
             event->Duration -= event->Start;
+            if (event->Text)
+                ba_sheet_adopt(event);
             return event->Text;
         }
         char *token = next_token(&p, false);
@@ -843,6 +849,13 @@ static bool mark_seen(struct parser_priv *pp, int id)
     return dup;
 }
 
+void ba_unmark_seen(ASS_Track *track, int id)
+{
+    struct parser_priv *pp = track->parser_priv;
+    if (id >= 0 && (size_t) id / 32 < pp->n_seen)
+        pp->seen[id / 32] &= ~(1u << id % 32);
+}
+
 static bool readorder_in_range(int id)
 {
     return id >= 0 && id < MAX_READORDER;
@@ -906,6 +919,7 @@ void ass_process_chunk(ASS_Track *track, const char *data, int size,
 
 void ass_flush_events(ASS_Track *track)
 {
+    ba_sheets_stop(track);
     for (int i = 0; i < track->n_events; i++)
         ass_free_event(track, i);
     track->n_events = 0;
@@ -933,9 +947,7 @@ void ass_prune_events(ASS_Track *track, long long deadline)
             track->events[kept++] = *event;
             continue;
         }
-        size_t word = event->ReadOrder / 32;
-        if (pp->check_readorder && event->ReadOrder >= 0 && word < pp->n_seen)
-            pp->seen[word] &= ~(1u << event->ReadOrder % 32);
+        ba_unmark_seen(track, event->ReadOrder);
         ass_free_event(track, i);
     }
     track->n_events = kept;

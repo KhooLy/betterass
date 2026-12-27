@@ -27,13 +27,13 @@ bool ba_vec_reserve(void *vec, int n, size_t size)
     return true;
 }
 
-static struct ba_program *program_of(ASS_Renderer *r, const ASS_Event *event)
+static struct ba_program *program_of(ASS_Renderer *r, const char *text)
 {
     bool fresh;
-    struct ba_program **slot = ba_map_get(&r->programs, event->Text, strlen(event->Text),
+    struct ba_program **slot = ba_map_get(&r->programs, text, strlen(text),
                                           r->frame, &fresh);
     if (fresh) {
-        *slot = ba_compile(event->Text);
+        *slot = ba_compile(text);
         ba_map_publish(&r->programs, slot);
     }
     return slot ? *slot : NULL;
@@ -41,7 +41,7 @@ static struct ba_program *program_of(ASS_Renderer *r, const ASS_Event *event)
 
 static bool positioned(ASS_Renderer *r, const ASS_Event *event)
 {
-    struct ba_program *p = event->Text ? program_of(r, event) : NULL;
+    struct ba_program *p = event->Text ? program_of(r, event->Text) : NULL;
     for (uint32_t i = 0; p && i < p->n_ops; i++) {
         if (p->ops[i].code >= OP_POS && p->ops[i].code <= OP_ORG)
             return true;
@@ -245,6 +245,33 @@ static void keep(struct ba_desk *desk, struct ba_kept *k, long long until)
     k->live = true;
 }
 
+static struct ba_dvec corner(const struct ba_item *it)
+{
+    double x = it->shape->box.x0, y = it->shape->box.y0;
+    return (struct ba_dvec) {it->fill[0][0] * x + it->fill[0][2], it->fill[1][1] * y + it->fill[1][2]};
+}
+
+static void place_sheet(struct ba_desk *desk, struct ba_sheet *sheet)
+{
+    struct ba_sprite *sp = &desk->sprites.v[desk->sprites.n - 1];
+    sp->sheet = sheet;
+    if (sp->n < 3)
+        return;
+    const struct ba_draw *d = &desk->draws.v[sp->first];
+    const struct ba_item *it[3];
+    for (int i = 0; i < 3; i++)
+        it[i] = &desk->items.v[d[i].first];
+    const struct ba_rect *box = &it[0]->shape->box;
+    struct ba_dvec at = corner(it[0]);
+    sp->sheet_x = at.x;
+    sp->sheet_y = at.y;
+    sp->cell_w = it[0]->fill[0][0] * (box->x1 - box->x0);
+    sp->cell_h = it[0]->fill[1][1] * (box->y1 - box->y0);
+    double step = corner(it[2]).y - at.y;
+    if (fabs(step - sp->cell_h) > 0.2 * sp->cell_h + 0.125)
+        sp->cell_h = step;
+}
+
 static bool draw_event(struct ba_desk *desk, ASS_Event *e)
 {
     ASS_Renderer *r = desk->r;
@@ -258,12 +285,25 @@ static bool draw_event(struct ba_desk *desk, ASS_Event *e)
     }
     if (k && reuse(desk, k))
         return true;
-    struct ba_program *prog = k && k->prog ? k->prog : program_of(r, e);
+    struct ba_sheet *sheet = ba_sheet_of(e);
+    const char *text = e->Text;
+    if (sheet) {
+        if (!ba_sheet_pin(sheet)) {
+            text = sheet->text;
+            sheet = NULL;
+        }
+        ba_sheet_unpin(ba_sheet_of(e));
+        if (!text)
+            return false;
+    }
+    struct ba_program *prog = k && k->prog ? k->prog : program_of(r, text);
     if (k)
         k->prog = prog;
     struct ba_eval state;
     if (!prog || !ba_eval_event(&state, desk, e, prog) || !ba_layout_event(&state))
         return false;
+    if (sheet)
+        place_sheet(desk, sheet);
     if (k)
         keep(desk, k, state.until);
     return true;
@@ -371,7 +411,7 @@ static struct render_priv *slot_of(ASS_Renderer *r, ASS_Event *event)
         slot = event->render_priv;
     }
     if (slot && slot->round != r->round)
-        *slot = (struct render_priv) {.round = r->round};
+        *slot = (struct render_priv) {.round = r->round, .sheet = slot->sheet};
     return slot;
 }
 
@@ -657,6 +697,86 @@ static int clamp_to(int v, int hi)
     return v < 0 ? 0 : v > hi ? hi : v;
 }
 
+static bool make_solid(ASS_Renderer *r)
+{
+    size_t need = (size_t) r->width * r->height;
+    if (r->solid_size >= need)
+        return true;
+    free(r->solid);
+    r->solid = malloc(need);
+    r->solid_size = r->solid ? need : 0;
+    if (!r->solid)
+        return false;
+    memset(r->solid, 0xff, need);
+    r->forget = true;
+    return true;
+}
+
+static void draw_cells(ASS_Renderer *r, const struct ba_sprite *sp, const struct ba_rect *at)
+{
+    const struct ba_mosaic *m = &sp->sheet->m;
+    int x0 = clamp_to(at->x0, r->width), x1 = clamp_to(at->x1, r->width);
+    int y0 = clamp_to(at->y0, r->height), y1 = clamp_to(at->y1, r->height);
+    double kx = (double) m->cols / (at->x1 - at->x0), ky = (double) m->rows / (at->y1 - at->y0);
+    struct ba_bitmap b = {.px = r->solid, .stride = r->width};
+    for (int y = y0; y < y1; y++) {
+        const uint32_t *row = m->px + (size_t) ((y - at->y0 + 0.5) * ky) * m->cols;
+        for (int x = x0, end; x < x1; x = end) {
+            uint32_t c = row[(int) ((x - at->x0 + 0.5) * kx)];
+            for (end = x + 1; end < x1 && row[(int) ((end - at->x0 + 0.5) * kx)] == c; end++)
+                continue;
+            emit(r, sp, &b, (struct ba_rect) {x, y, end, y + 1}, c << 8 | (c >> 24 ^ 0xff),
+                 IMAGE_TYPE_CHARACTER, x, y);
+        }
+    }
+}
+
+static void draw_sheet(ASS_Renderer *r, const struct ba_sprite *sp)
+{
+    const struct ba_mosaic *m = &sp->sheet->m;
+    struct ba_rect at = {lround(sp->sheet_x), lround(sp->sheet_y),
+                         lround(sp->sheet_x + sp->cell_w * m->cols),
+                         lround(sp->sheet_y + sp->cell_h * m->rows)};
+    if (at.x0 >= at.x1 || at.y0 >= at.y1 || !ba_sheet_pin(sp->sheet))
+        return;
+    bool alone = r->want_pictures && !r->images[r->cur_images].n;
+    struct ba_picture *p = alone ? ba_push(&r->pictures[r->cur_images]) : NULL;
+    if (!p) {
+        if (make_solid(r))
+            draw_cells(r, sp, &at);
+        ba_sheet_unpin(sp->sheet);
+        return;
+    }
+    *p = (struct ba_picture) {
+        .sheet = sp->sheet,
+        .pic = {
+            .w = m->cols, .h = m->rows, .stride = m->cols, .pixels = m->px,
+            .dst_x = at.x0, .dst_y = at.y0, .dst_w = at.x1 - at.x0, .dst_h = at.y1 - at.y0,
+        },
+    };
+}
+
+static void drop_pictures(ASS_Renderer *r, int list)
+{
+    for (int i = 0; i < r->pictures[list].n; i++)
+        ba_sheet_unpin(r->pictures[list].v[i].sheet);
+    r->pictures[list].n = 0;
+}
+
+static bool same_pictures(const ASS_Renderer *r)
+{
+    const struct ba_picture *a = r->pictures[0].v, *b = r->pictures[1].v;
+    int n = r->pictures[0].n;
+    if (n != r->pictures[1].n)
+        return false;
+    for (int i = 0; i < n; i++) {
+        if (a[i].sheet != b[i].sheet || a[i].pic.pixels != b[i].pic.pixels ||
+            memcmp(&a[i].pic.dst_x, &b[i].pic.dst_x, 4 * sizeof(int)))
+            return false;
+    }
+    return true;
+}
+
 static void draw_background(ASS_Renderer *r, const struct ba_sprite *sp)
 {
     int top = sp->top - sp->shift;
@@ -666,16 +786,8 @@ static void draw_background(ASS_Renderer *r, const struct ba_sprite *sp)
         .x1 = clamp_to(sp->left + sp->width + sp->back_x, r->width),
         .y1 = clamp_to(top + sp->height + sp->back_y, r->height),
     };
-    size_t need = (size_t) r->width * r->height;
-    if (r->solid_size < need) {
-        free(r->solid);
-        r->solid = malloc(need);
-        r->solid_size = r->solid ? need : 0;
-        if (!r->solid)
-            return;
-        memset(r->solid, 0xff, need);
-        r->forget = true;
-    }
+    if (!make_solid(r))
+        return;
     struct ba_bitmap b = {.px = r->solid, .stride = r->width};
     emit(r, sp, &b, at, sp->back_color, IMAGE_TYPE_SHADOW, at.x0, at.y0);
 }
@@ -684,7 +796,7 @@ static int compare_frames(const ASS_Renderer *r)
 {
     const ASS_Image *a = r->images[!r->cur_images].v, *b = r->images[r->cur_images].v;
     int n = r->images[r->cur_images].n, diff = 0;
-    if (r->forget || n != r->images[!r->cur_images].n)
+    if (r->forget || n != r->images[!r->cur_images].n || !same_pictures(r))
         return 2;
     for (int i = 0; i < n; i++) {
         if (a[i].w != b[i].w || a[i].h != b[i].h || a[i].stride != b[i].stride ||
@@ -817,6 +929,7 @@ ASS_Image *ass_render_frame(ASS_Renderer *r, ASS_Track *track, long long now, in
 {
     r->cur_images = !r->cur_images;
     r->images[r->cur_images].n = 0;
+    drop_pictures(r, r->cur_images);
     r->frame++;
     trim_caches(r);
     trim_programs(r);
@@ -826,6 +939,7 @@ ASS_Image *ass_render_frame(ASS_Renderer *r, ASS_Track *track, long long now, in
         return NULL;
     }
     r->draws.n = r->sprites.n = 0;
+    ba_sheets_seek(track, now);
     lay_out_frame(r);
     fix_collisions(r);
     ba_run_jobs(r);
@@ -834,6 +948,10 @@ ASS_Image *ass_render_frame(ASS_Renderer *r, ASS_Track *track, long long now, in
         const struct ba_sprite *sp = &r->sprites.v[i];
         if (sp->background)
             draw_background(r, sp);
+        if (sp->sheet) {
+            draw_sheet(r, sp);
+            continue;
+        }
         for (enum layer l = SHADOW; l <= FILL; l++)
             draw_layer(r, sp, l);
     }
@@ -903,6 +1021,8 @@ void ass_renderer_done(ASS_Renderer *r)
         return;
     ba_pool_free(r->pool);
     drop_kept(r);
+    drop_pictures(r, 0);
+    drop_pictures(r, 1);
     for (int i = 0; i < r->n_scratch; i++)
         ba_scratch_free(&r->scratch[i]);
     free(r->scratch);
@@ -917,7 +1037,8 @@ void ass_renderer_done(ASS_Renderer *r)
     void *lists[] = {
         r->desks, r->pending.v, r->draws.v, r->sprites.v,
         r->stroke_jobs.v, r->lod_jobs.v, r->mask_jobs.v, r->clip_jobs.v, r->cut_jobs.v,
-        r->active.v, r->images[0].v, r->images[1].v, r->slots.v, r->solid,
+        r->active.v, r->images[0].v, r->images[1].v,
+        r->pictures[0].v, r->pictures[1].v, r->slots.v, r->solid,
         r->index.order, r->index.max_end, r->kept.v, r->user_style.FontName,
     };
     for (size_t i = 0; i < sizeof(lists) / sizeof(lists[0]); i++)
@@ -1058,6 +1179,20 @@ void ass_set_stateless(ASS_Renderer *r, int stateless)
 int ass_frame_history_dependent(ASS_Renderer *r)
 {
     return r->history_dependent;
+}
+
+void ass_set_pictures(ASS_Renderer *r, int enable)
+{
+    r->want_pictures = enable;
+}
+
+ASS_Picture *ass_get_pictures(ASS_Renderer *r)
+{
+    struct ba_picture *p = r->pictures[r->cur_images].v;
+    int n = r->pictures[r->cur_images].n;
+    for (int i = 0; i + 1 < n; i++)
+        p[i].pic.next = &p[i + 1].pic;
+    return n ? &p->pic : NULL;
 }
 
 void ass_set_threads(ASS_Renderer *r, int threads)

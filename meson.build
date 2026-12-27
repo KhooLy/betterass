@@ -8,6 +8,7 @@ deps = [
     dependency('freetype2'),
     dependency('harfbuzz'),
     dependency('fribidi', version: '>=1.0'),
+    dependency('zlib'),
 ]
 flags = ['-D_GNU_SOURCE', '-Wno-missing-field-initializers']
 
@@ -30,8 +31,8 @@ endif
 inc = include_directories('include', 'include/ass')
 betterass = library('betterass',
     'src/eval.c', 'src/font.c', 'src/layout.c', 'src/library.c', 'src/map.c', 'src/mask.c',
-    'src/num.c', 'src/outline.c', 'src/path.c', 'src/pool.c', 'src/program.c', 'src/raster.c',
-    'src/render.c', 'src/track.c',
+    'src/mosaic.c', 'src/num.c', 'src/outline.c', 'src/path.c', 'src/pool.c', 'src/program.c', 'src/raster.c',
+    'src/render.c', 'src/sheet.c', 'src/track.c',
     include_directories: [inc, include_directories('src')],
     dependencies: deps, c_args: flags, install: true)
 betterass_dep = declare_dependency(include_directories: inc, link_with: betterass)

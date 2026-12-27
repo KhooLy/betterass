@@ -610,6 +610,18 @@ void ass_set_stateless(ASS_Renderer *priv, int stateless);
 int ass_frame_history_dependent(ASS_Renderer *priv);
 void ass_set_threads(ASS_Renderer *priv, int threads);
 
+typedef struct ass_picture {
+    int w, h, stride;
+    const uint32_t *pixels;
+    int dst_x, dst_y, dst_w, dst_h;
+    struct ass_picture *next;
+} ASS_Picture;
+
+int ass_process_packed_chunk(ASS_Track *track, const char *data, int size,
+                             long long timecode, long long duration);
+void ass_set_pictures(ASS_Renderer *priv, int enable);
+ASS_Picture *ass_get_pictures(ASS_Renderer *priv);
+
 /**
  * \brief Render a frame, producing a list of ASS_Image.
  * \param priv renderer handle

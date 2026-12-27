@@ -4,6 +4,7 @@
 #include "map.h"
 #include "pool.h"
 #include "raster.h"
+#include "sheet.h"
 
 enum ba_effect { FX_NONE, FX_K, FX_KF, FX_KO };
 
@@ -144,6 +145,13 @@ struct ba_sprite {
     bool collides;
     uint32_t back_color;
     int back_x, back_y;
+    struct ba_sheet *sheet;
+    double sheet_x, sheet_y, cell_w, cell_h;
+};
+
+struct ba_picture {
+    ASS_Picture pic;
+    struct ba_sheet *sheet;
 };
 
 struct ba_kept {
@@ -249,6 +257,8 @@ struct ass_renderer {
 
     BA_VEC(ASS_Image) images[2];
     int cur_images;
+    BA_VEC(struct ba_picture) pictures[2];
+    bool want_pictures;
     uint8_t *solid;
     size_t solid_size;
     bool forget;
