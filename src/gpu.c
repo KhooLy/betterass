@@ -42,7 +42,7 @@ struct part {
 };
 
 struct work {
-    uint32_t v[4];
+    uint32_t what, at;
 };
 
 struct print {
@@ -93,7 +93,6 @@ struct ass_gpu {
     VEC(struct part) parts;
     VEC(struct print) prints;
     VEC(struct work) lists[STAGES];
-    int groups[STAGES];
     VEC(struct work) work;
     VEC(float) weights;
     size_t n_edge_cells, n_cells;
@@ -157,7 +156,7 @@ static const struct {
     [POINTS] = {"Points", "readonly buffer Points { vec2 points[]; }"},
     [LAYERS] = {"Layers", "readonly buffer Layers { Layer layers[]; }"},
     [PARTS] = {"Parts", "readonly buffer Parts { Part parts[]; }"},
-    [WORK] = {"Work", "readonly buffer Work { uvec4 work[]; }"},
+    [WORK] = {"Work", "readonly buffer Work { uvec2 work[]; }"},
     [WEIGHTS] = {"Weights", "readonly buffer Weights { float weights[]; }"},
     [PRINTS] = {"Prints", "readonly buffer Prints { Print prints[]; }"},
     [ATLAS] = {"atlas", "uniform image2D atlas"},
@@ -385,21 +384,25 @@ static bool settle(ASS_GPU *g, const ASS_Scene *scene)
     return true;
 }
 
-static void add_work(ASS_GPU *g, int stage, uint32_t index, int groups, uint32_t a, uint32_t b)
+static struct work *add_work(ASS_GPU *g, int stage, int groups)
 {
-    struct work *w = PUSH(&g->lists[stage]);
-    if (!w) {
+    int n = g->lists[stage].n;
+    if (!reserve(&g->lists[stage], n + groups, sizeof(*g->lists[stage].v))) {
         g->broken = true;
-        return;
+        return NULL;
     }
-    *w = (struct work) {{index, g->groups[stage], a, b}};
-    g->groups[stage] += groups;
+    g->lists[stage].n += groups;
+    return g->lists[stage].v + n;
 }
 
 static void add_tiles(ASS_GPU *g, int stage, int index, int w, int h)
 {
     int across = (w + TILE - 1) / TILE, down = (h + TILE - 1) / TILE;
-    add_work(g, stage, index, across * down, across, 0);
+    struct work *to = add_work(g, stage, across * down);
+    for (int y = 0; to && y < down; y++) {
+        for (int x = 0; x < across; x++)
+            *to++ = (struct work) {index, y << 16 | x};
+    }
 }
 
 static int add_kernel(ASS_GPU *g, double var, int soften, int32_t *reach)
@@ -445,7 +448,11 @@ static void add_edges(ASS_GPU *g, const struct ba_layer *l, int index, int side)
         return;
     }
     *run = (struct run) {l->pts[side], n};
-    add_work(g, EDGES, index, (n + EDGE_GROUP - 2) / EDGE_GROUP, g->n_points, (n - 1) << 1 | side);
+    struct work *to = add_work(g, EDGES, (n + EDGE_GROUP - 2) / EDGE_GROUP);
+    for (int at = 0; to && at < n - 1; at += EDGE_GROUP) {
+        int count = n - 1 - at < EDGE_GROUP ? n - 1 - at : EDGE_GROUP;
+        *to++ = (struct work) {index << 8 | count << 1 | side, g->n_points + at};
+    }
     g->n_points += n;
 }
 
@@ -496,7 +503,9 @@ static int add_layer(ASS_GPU *g, const struct ba_layer *l)
     g->n_edge_cells += edge_cells(l);
     add_edges(g, l, index, 0);
     add_edges(g, l, index, 1);
-    add_work(g, SUM, index, steps(h, ROW_GROUP), 0, 0);
+    struct work *to = add_work(g, SUM, steps(h, ROW_GROUP));
+    for (int y = 0; to && y < h; y += ROW_GROUP)
+        *to++ = (struct work) {index, y};
     if (!out->blurred)
         return index;
     out->small_w = w + 2 * out->pad_x;
@@ -743,14 +752,13 @@ static bool flush(ASS_GPU *g)
         ok = reserve(&g->work, g->work.n + n, sizeof(*g->work.v));
         if (!ok)
             break;
-        g->work.v[i] = (struct work) {{g->work.n, g->groups[i], n}};
+        g->work.v[i] = (struct work) {g->work.n, n};
         if (n)
             memcpy(g->work.v + g->work.n, g->lists[i].v, n * sizeof(*g->work.v));
         g->work.n += n;
     }
     if (ok) {
-        g->work.v[CLEAR].v[0] = edges;
-        g->groups[CLEAR] = (edges + CLEAR_GROUP - 1) / CLEAR_GROUP;
+        g->work.v[CLEAR].what = edges;
     }
     next_inputs(g);
     ok = ok && fit_buffer(g, CELLS, (total ? total : 1) * 4) &&
@@ -761,9 +769,9 @@ static bool flush(ASS_GPU *g)
          send(g, WORK, g->work.v, g->work.n * sizeof(*g->work.v)) &&
          send(g, WEIGHTS, g->weights.v, g->weights.n * sizeof(*g->weights.v));
     for (int i = 0; ok && i < STAGES; i++)
-        run_stage(g, i, g->groups[i]);
+        run_stage(g, i, i == CLEAR ? (edges + CLEAR_GROUP - 1) / CLEAR_GROUP : g->lists[i].n);
     for (int i = 0; i < STAGES; i++)
-        g->lists[i].n = g->groups[i] = 0;
+        g->lists[i].n = 0;
     g->n_points = g->runs.n = g->layers.n = g->parts.n = 0;
     g->prints.n = g->weights.n = 0;
     g->n_edge_cells = g->n_cells = 0;
