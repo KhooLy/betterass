@@ -208,6 +208,11 @@ static bool bidi_break(const struct layout *t, int i)
                                t->desk->looks.v[t->cells[i].look].hspacing));
 }
 
+static bool never_rtl(uint32_t cp)
+{
+    return cp < 0x590 || (cp >= 0x2e80 && cp < 0xd800) || cp == 0xfffc;
+}
+
 static bool find_levels(struct layout *t)
 {
     ASS_Renderer *r = t->r;
@@ -221,7 +226,7 @@ static bool find_levels(struct layout *t)
     for (int i = 0; i < t->n; i++) {
         desk->text.v[i] = t->cells[i].cp;
         desk->levels.v[i] = 0;
-        t->simple_dir &= t->cells[i].cp < 0x590;
+        t->simple_dir &= never_rtl(t->cells[i].cp);
     }
     if (t->simple_dir)
         return true;
