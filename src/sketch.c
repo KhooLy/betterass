@@ -33,6 +33,12 @@ void ba_sketch_unref(struct ba_sketch *s)
         return;
     for (int i = 0; i < 4; i++)
         free(s->layers[i / 2].pts[i % 2]);
+    for (int i = 0; i < 2; i++)
+        ba_tiles_free(s->layers[i].tiles);
+    for (int i = 0; i < SKETCH_PARTS; i++) {
+        free(s->parts[i].look);
+        free(s->parts[i].cuts);
+    }
     for (int i = 0; i < s->n_prints; i++)
         ba_sketch_unref(s->prints[i].letter);
     free(s->prints);
@@ -139,6 +145,13 @@ void ba_sketch_blur(struct ba_layer *l, double var_x, double var_y, int be)
     l->var_x = var_x;
     l->var_y = var_y;
     l->soften = be;
+}
+
+struct ba_grid ba_grid_of(const struct ba_layer *l)
+{
+    int w = (l->w + l->step_x - 1) / l->step_x, h = (l->h + l->step_y - 1) / l->step_y;
+    int pad_x = l->pad_x / l->step_x, pad_y = l->pad_y / l->step_y;
+    return (struct ba_grid) {w, h, pad_x, pad_y, w + 2 * pad_x + 2, h + 2 * pad_y};
 }
 
 ASS_Scene *ass_scene_ref(ASS_Scene *scene)

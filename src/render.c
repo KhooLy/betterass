@@ -630,11 +630,9 @@ static void fix_collisions(ASS_Renderer *r)
     }
 }
 
-static void emit(ASS_Renderer *r, const struct ba_sprite *sp, const struct ba_bitmap *b,
+static void push_image(ASS_Renderer *r, const struct ba_sprite *sp, const struct ba_bitmap *b,
                  struct ba_rect at, uint32_t color, int type, int ox, int oy)
 {
-    if ((color & 0xff) == 0xff || at.x0 >= at.x1)
-        return;
     int y0 = at.y0 + sp->shift, y1 = at.y1 + sp->shift;
     if (sp->shift) {
         y0 = y0 < 0 ? 0 : y0;
@@ -659,6 +657,28 @@ static void emit(ASS_Renderer *r, const struct ba_sprite *sp, const struct ba_bi
         .bitmap = b->px ? b->px + row * b->stride + (at.x0 - ox) : NULL,
         .color = color, .dst_x = at.x0, .dst_y = y0, .type = type,
     };
+}
+
+static void emit(ASS_Renderer *r, const struct ba_sprite *sp, const struct ba_bitmap *b,
+                 struct ba_rect at, uint32_t color, int type, int ox, int oy)
+{
+    if ((color & 0xff) == 0xff || at.x0 >= at.x1)
+        return;
+    const struct ba_part *p = r->want_scene && b->sketch ? &b->sketch->parts[b->part] : NULL;
+    if (!p || !p->cuts) {
+        push_image(r, sp, b, at, color, type, ox, oy);
+        return;
+    }
+    struct ba_bitmap solid = *b;
+    solid.sketch = NULL;
+    solid.part = 0;
+    for (int i = 0; i < p->n_cuts; i++) {
+        const struct ba_cut *c = &p->cuts[i];
+        struct ba_rect k = {.x0 = ox + c->x0, .y0 = oy + c->y0, .x1 = ox + c->x1, .y1 = oy + c->y1};
+        k = meet(k, at);
+        if (k.x0 < k.x1 && k.y0 < k.y1)
+            push_image(r, sp, c->solid ? &solid : b, k, color, type, ox, oy);
+    }
 }
 
 static void emit_split(ASS_Renderer *r, const struct ba_sprite *sp, const struct ba_bitmap *b,

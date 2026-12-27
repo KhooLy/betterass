@@ -666,6 +666,8 @@ static void mask_job(void *ctx, int i, int worker)
     struct ba_mask *m = d->mask;
     if (r->want_scene) {
         sketch_mask(s, d, m);
+        if (m->sketch && !d->cast)
+            ba_sketch_tiles(m->sketch);
         m->ready = true;
         return;
     }
@@ -751,6 +753,7 @@ static void clip_job(void *ctx, int i, int worker)
             ba_sketch_blur(&k->layers[0], 0, 0, 0);
             m->b = ba_layer_area(&k->layers[0], at);
             set_part(k, &m->b, SKETCH_FILL, 0, NULL);
+            ba_sketch_tiles(k);
         } else {
             ba_sketch_unref(k);
         }
