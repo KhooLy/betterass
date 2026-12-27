@@ -19,7 +19,7 @@
 #define ROW_LIMIT 1024
 #define INPUT_SETS 8
 
-enum { CLEAR, EDGES, SUM, SHRINK, ACROSS, DOWN, PAINT, CLIP, STAGES };
+enum { CLEAR, EDGES, SUM, ACROSS, DOWN, PAINT, CLIP, STAGES };
 enum { CELLS, SEGS, LAYERS, PARTS, WORK, WEIGHTS, BUFFERS };
 
 struct layer {
@@ -103,7 +103,6 @@ static const struct {
     [CLEAR] = {clear_glsl, ""},
     [EDGES] = {edges_glsl, ""},
     [SUM] = {sum_glsl, ""},
-    [SHRINK] = {shrink_glsl, ""},
     [ACROSS] = {blur_glsl, "#define ACROSS\n"},
     [DOWN] = {blur_glsl, ""},
     [PAINT] = {paint_glsl, ""},
@@ -374,9 +373,16 @@ static void add_edges(ASS_GPU *g, const struct ba_layer *l, int index, int side)
     g->segs.n += n;
 }
 
+static int steps(int size, int step)
+{
+    return (size + step - 1) / step;
+}
+
 static size_t edge_cells(const struct ba_layer *l)
 {
-    return (size_t) (l->w + 2) * l->h * (l->n[1] ? 2 : 1);
+    if (!l->w)
+        return 0;
+    return (size_t) (steps(l->w, l->step_x) + 2) * steps(l->h, l->step_y) * (l->n[1] ? 2 : 1);
 }
 
 static bool blurred(const struct ba_layer *l)
@@ -388,8 +394,8 @@ static size_t blur_cells(const struct ba_layer *l)
 {
     if (!blurred(l))
         return 0;
-    size_t w = (l->w + 2 * l->pad_x + l->step_x - 1) / l->step_x;
-    size_t h = (l->h + 2 * l->pad_y + l->step_y - 1) / l->step_y;
+    size_t w = steps(l->w + 2 * l->pad_x, l->step_x);
+    size_t h = steps(l->h + 2 * l->pad_y, l->step_y);
     return 2 * w * h;
 }
 
@@ -402,25 +408,25 @@ static int add_layer(ASS_GPU *g, const struct ba_layer *l)
         g->broken = true;
         return -1;
     }
-    int index = g->layers.n - 1, plane = (l->w + 2) * l->h;
+    int index = g->layers.n - 1;
+    int w = steps(l->w, l->step_x), h = steps(l->h, l->step_y);
     *out = (struct layer) {
-        .cells = {g->n_edge_cells, l->n[1] ? g->n_edge_cells + plane : 0},
-        .stride = l->w + 2, .w = l->w, .h = l->h,
-        .pad_x = l->pad_x, .pad_y = l->pad_y, .step_x = l->step_x, .step_y = l->step_y,
+        .cells = {g->n_edge_cells, l->n[1] ? g->n_edge_cells + (w + 2) * h : 0},
+        .stride = w + 2, .w = w, .h = h,
+        .pad_x = l->pad_x / l->step_x, .pad_y = l->pad_y / l->step_y,
+        .step_x = l->step_x, .step_y = l->step_y,
         .blurred = blurred(l),
     };
     g->n_edge_cells += edge_cells(l);
     add_edges(g, l, index, 0);
     add_edges(g, l, index, 1);
-    add_work(g, SUM, index, (l->h + ROW_GROUP - 1) / ROW_GROUP, 0, 0);
+    add_work(g, SUM, index, steps(h, ROW_GROUP), 0, 0);
     if (!out->blurred)
         return index;
-    out->small_w = (l->w + 2 * l->pad_x + l->step_x - 1) / l->step_x;
-    out->small_h = (l->h + 2 * l->pad_y + l->step_y - 1) / l->step_y;
+    out->small_w = w + 2 * out->pad_x;
+    out->small_h = h + 2 * out->pad_y;
     out->kernel_x = add_kernel(g, l->var_x, l->soften, &out->reach_x);
     out->kernel_y = add_kernel(g, l->var_y, l->soften, &out->reach_y);
-    if (l->step_x > 1 || l->step_y > 1)
-        add_tiles(g, SHRINK, index, out->small_w, out->small_h);
     add_tiles(g, ACROSS, index, out->small_w, out->small_h);
     add_tiles(g, DOWN, index, out->small_w, out->small_h);
     return index;

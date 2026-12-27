@@ -3,7 +3,7 @@
 
 #include "sketch.h"
 
-#define WIDEST 25.0
+#define WIDEST 3.0
 #define MAX_STEP 64
 
 struct ba_sketch *ba_sketch_new(void)
@@ -103,7 +103,7 @@ void ba_sketch_blur(struct ba_layer *l, double var_x, double var_y, int be)
     l->step_x = l->step_y = 1;
     if (var_x < 1e-3 && var_y < 1e-3 && !be)
         return;
-    if (be > 4) {
+    if (be > 4 || (be && fmax(var_x, var_y) > WIDEST)) {
         var_x += be * 0.5;
         var_y += be * 0.5;
         be = 0;

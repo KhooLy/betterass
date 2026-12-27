@@ -45,12 +45,12 @@ Milliseconds per frame, average / 99th percentile, lower is better. A frame at 2
 
 | Script | libass 0.17.5 | betterass, CPU | betterass, GPU: CPU time |
 | --- | --- | --- | --- |
-| FSF, 1080p | 8.74 / 15.4 | 2.24 / 4.6 | 1.79 / 5.1 |
-| Apothecary Diaries, 1080p | 14.29 / 24.1 | 1.92 / 3.8 | 2.01 / 5.7 |
-| Kaguya, 1080p | 4.74 / 18.2 | 1.34 / 6.2 | 0.79 / 4.8 |
-| Kaguya, 4K | 12.93 / 49.3 | 5.54 / 20.5 | 1.26 / 7.6 |
+| FSF, 1080p | 8.74 / 15.4 | 2.24 / 4.6 | 1.95 / 6.6 |
+| Apothecary Diaries, 1080p | 14.29 / 24.1 | 1.92 / 3.8 | 2.13 / 5.1 |
+| Kaguya, 1080p | 4.74 / 18.2 | 1.34 / 6.2 | 0.81 / 4.1 |
+| Kaguya, 4K | 12.93 / 49.3 | 5.54 / 20.5 | 0.95 / 4.7 |
 
-The last column is what the CPU spends when the GPU draws. Waiting for the GPU to finish as well, the averages are 2.22, 2.25, 1.84 and 7.21 ms.
+The last column is what the CPU spends when the GPU draws. Waiting for the GPU to finish as well, the averages are 2.19, 2.36, 1.79 and 2.34 ms.
 
 Measured on an i7-13620H and an RTX 4060 laptop GPU. betterass uses 4 threads here, libass renders on one.
 
