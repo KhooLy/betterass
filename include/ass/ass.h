@@ -622,6 +622,21 @@ int ass_process_packed_chunk(ASS_Track *track, const char *data, int size,
 void ass_set_pictures(ASS_Renderer *priv, int enable);
 ASS_Picture *ass_get_pictures(ASS_Renderer *priv);
 
+typedef struct ass_scene ASS_Scene;
+
+typedef struct ass_scene_part {
+    int src_x, src_y;
+    int dst_x, dst_y, w, h;
+    uint32_t color;
+    int part;
+} ASS_ScenePart;
+
+void ass_set_scenes(ASS_Renderer *priv, int enable);
+ASS_Scene *ass_get_scene(ASS_Renderer *priv);
+ASS_Scene *ass_scene_ref(ASS_Scene *scene);
+void ass_scene_unref(ASS_Scene *scene);
+int ass_scene_parts(const ASS_Scene *scene, const ASS_ScenePart **parts);
+
 /**
  * \brief Render a frame, producing a list of ASS_Image.
  * \param priv renderer handle

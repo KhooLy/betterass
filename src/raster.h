@@ -2,9 +2,13 @@
 
 #include "outline.h"
 
+struct ba_sketch;
+
 struct ba_bitmap {
     uint8_t *px;
     int x, y, w, h, stride;
+    struct ba_sketch *sketch;
+    int part;
 };
 
 struct ba_path {
@@ -37,6 +41,11 @@ bool ba_path_room(struct ba_path *p, int points, int ends);
 bool ba_path_simplify(struct ba_path *out, const struct ba_outline *o, double scale);
 bool ba_path_add(struct ba_path *out, const struct ba_path *p, double m[3][3]);
 void ba_scratch_free(struct ba_scratch *s);
+
+static inline bool ba_bitmap_empty(const struct ba_bitmap *b)
+{
+    return !b->px && !b->sketch;
+}
 
 bool ba_bitmap_alloc(struct ba_bitmap *b, int x, int y, int w, int h);
 void ba_bitmap_free(struct ba_bitmap *b);

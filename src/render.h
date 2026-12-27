@@ -5,6 +5,7 @@
 #include "pool.h"
 #include "raster.h"
 #include "sheet.h"
+#include "sketch.h"
 
 enum ba_effect { FX_NONE, FX_K, FX_KF, FX_KO };
 
@@ -96,6 +97,7 @@ struct ba_item {
 
 struct ba_mask {
     struct ba_bitmap fill, border, shadow;
+    struct ba_sketch *sketch;
     uint32_t id;
     bool ready, shadow_is_border, shadow_is_fill;
     int shadow_dx, shadow_dy;
@@ -147,6 +149,11 @@ struct ba_sprite {
     int back_x, back_y;
     struct ba_sheet *sheet;
     double sheet_x, sheet_y, cell_w, cell_h;
+};
+
+struct ba_mark {
+    struct ba_sketch *sketch;
+    int part, x, y;
 };
 
 struct ba_picture {
@@ -256,6 +263,9 @@ struct ass_renderer {
     BA_VEC(int) active;
 
     BA_VEC(ASS_Image) images[2];
+    BA_VEC(struct ba_mark) marks[2];
+    bool want_scene;
+    ASS_Scene *scene;
     int cur_images;
     BA_VEC(struct ba_picture) pictures[2];
     bool want_pictures;

@@ -28,11 +28,22 @@ if iconv.found()
     flags += '-DBA_ICONV'
 endif
 
+gpu_src = []
+placebo = dependency('libplacebo', version: '>=7', required: false)
+if placebo.found()
+    deps += placebo
+    gpu_src = files('src/gpu.c')
+endif
+
 inc = include_directories('include', 'include/ass')
 betterass = library('betterass',
     'src/eval.c', 'src/font.c', 'src/layout.c', 'src/library.c', 'src/map.c', 'src/mask.c',
     'src/mosaic.c', 'src/num.c', 'src/outline.c', 'src/path.c', 'src/pool.c', 'src/program.c', 'src/raster.c',
-    'src/render.c', 'src/sheet.c', 'src/track.c',
+    'src/render.c', 'src/sheet.c', 'src/sketch.c', 'src/track.c', gpu_src,
     include_directories: [inc, include_directories('src')],
     dependencies: deps, c_args: flags, install: true)
+gpu = placebo.found()
 betterass_dep = declare_dependency(include_directories: inc, link_with: betterass)
+if gpu
+    install_headers('include/ass/ass_gpu.h', subdir: 'ass')
+endif

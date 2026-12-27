@@ -37,15 +37,18 @@ static void drop_mask(void *v)
     ba_bitmap_free(&m->fill);
     ba_bitmap_free(&m->border);
     ba_bitmap_free(&m->shadow);
+    ba_sketch_unref(m->sketch);
 }
 
 static void drop_clip(void *v)
 {
+    ba_sketch_unref(((struct ba_clip_mask *) v)->b.sketch);
     ba_bitmap_free(&((struct ba_clip_mask *) v)->b);
 }
 
 static void drop_clipped(void *v)
 {
+    ba_sketch_unref(((struct ba_clipped *) v)->b.sketch);
     ba_bitmap_free(&((struct ba_clipped *) v)->b);
 }
 
@@ -54,20 +57,28 @@ static size_t bytes(const struct ba_bitmap *b)
     return (size_t) b->stride * b->h;
 }
 
+static size_t sketch_size(const struct ba_sketch *s)
+{
+    return s ? s->size : 0;
+}
+
 static size_t mask_size(const void *v)
 {
     const struct ba_mask *m = v;
-    return sizeof(*m) + bytes(&m->fill) + bytes(&m->border) + bytes(&m->shadow);
+    return sizeof(*m) + bytes(&m->fill) + bytes(&m->border) + bytes(&m->shadow) +
+           sketch_size(m->sketch);
 }
 
 static size_t clip_size(const void *v)
 {
-    return sizeof(struct ba_clip_mask) + bytes(&((const struct ba_clip_mask *) v)->b);
+    const struct ba_bitmap *b = &((const struct ba_clip_mask *) v)->b;
+    return sizeof(struct ba_clip_mask) + bytes(b) + sketch_size(b->sketch);
 }
 
 static size_t clipped_size(const void *v)
 {
-    return sizeof(struct ba_clipped) + bytes(&((const struct ba_clipped *) v)->b);
+    const struct ba_bitmap *b = &((const struct ba_clipped *) v)->b;
+    return sizeof(struct ba_clipped) + bytes(b) + sketch_size(b->sketch);
 }
 
 void ba_mask_maps(ASS_Renderer *r)
@@ -140,19 +151,16 @@ static struct ba_path *clean_path(struct ba_scratch *s)
     return &s->path;
 }
 
-static void raster_fill(struct ba_scratch *s, const struct ba_draw *d,
-                        struct ba_bitmap *out)
+static void fill_path(struct ba_scratch *s, const struct ba_draw *d)
 {
     struct ba_path *path = clean_path(s);
     for (int i = 0; i < d->n; i++) {
         const struct ba_item *it = &d->items[i];
         add_lod(path, it->lod, it->fill, d->x, d->y);
     }
-    ba_raster(s, out, d->crop);
 }
 
-static void raster_box(struct ba_scratch *s, const struct ba_draw *d,
-                       struct ba_bitmap *out)
+static void box_path(struct ba_scratch *s, const struct ba_draw *d)
 {
     float xs[] = {0, 64, 64, 0}, ys[] = {0, 0, 64, 64};
     int end = 4;
@@ -162,7 +170,18 @@ static void raster_box(struct ba_scratch *s, const struct ba_draw *d,
     struct ba_path *path = clean_path(s);
     for (int i = 0; i < d->n; i++)
         add_lod(path, &unit, d->items[i].edge, d->x, d->y);
-    ba_raster(s, out, d->crop);
+}
+
+static void border_path(struct ba_scratch *s, const struct ba_draw *d, int side)
+{
+    struct ba_path *path = clean_path(s);
+    for (int i = 0; i < d->n; i++) {
+        const struct ba_item *it = &d->items[i];
+        if (it->stroke && it->stroke->ready)
+            add_lod(path, it->edge_lod[side], it->edge, d->x, d->y);
+        else if (!side)
+            add_lod(path, it->lod, it->fill, d->x, d->y);
+    }
 }
 
 static bool join(struct ba_bitmap *a, struct ba_bitmap *b)
@@ -196,14 +215,7 @@ static void raster_border(struct ba_scratch *s, const struct ba_draw *d,
 {
     struct ba_bitmap side[2] = {0};
     for (int k = 0; k < 2; k++) {
-        struct ba_path *path = clean_path(s);
-        for (int i = 0; i < d->n; i++) {
-            const struct ba_item *it = &d->items[i];
-            if (it->stroke && it->stroke->ready)
-                add_lod(path, it->edge_lod[k], it->edge, d->x, d->y);
-            else if (!k)
-                add_lod(path, it->lod, it->fill, d->x, d->y);
-        }
+        border_path(s, d, k);
         ba_raster(s, &side[k], d->crop);
     }
     join(&side[0], &side[1]);
@@ -226,44 +238,186 @@ static double variance(int step)
     return s * s;
 }
 
+struct plan {
+    bool border, box, edge;
+    bool fill, see_fill, see_edge, see_shadow;
+    bool in_shadow, cut_edge, cut_shadow, soft_fill;
+    double vx, vy;
+};
+
+static struct plan plan_mask(const struct ba_draw *d)
+{
+    int flags = d->filter.flags;
+    bool in_border = flags & MASK_FILL_IN_BORDER;
+    struct plan p = {
+        .border = flags & MASK_BORDER, .box = flags & MASK_BOX,
+        .in_shadow = flags & MASK_FILL_IN_SHADOW,
+        .see_fill = d->effect || (d->c[0] & 0xff) != 0xff,
+        .see_shadow = (flags & MASK_SHADOW) && (d->c[3] & 0xff) != 0xff,
+        .vx = variance(d->filter.blur_x), .vy = variance(d->filter.blur_y),
+    };
+    p.edge = p.border || (p.box && (flags & MASK_SHADOW));
+    p.see_edge = p.edge && (d->c[2] & 0xff) != 0xff;
+    p.cut_edge = p.edge && !in_border && (p.see_edge || (!p.in_shadow && p.see_shadow));
+    p.cut_shadow = p.border && in_border && !p.in_shadow && p.see_shadow;
+    p.fill = p.see_fill || p.cut_edge || p.cut_shadow || (p.see_shadow && !p.edge);
+    p.soft_fill = !p.border || p.box;
+    return p;
+}
+
+static struct ba_rect join_rects(struct ba_rect a, struct ba_rect b)
+{
+    return (struct ba_rect) {
+        a.x0 < b.x0 ? a.x0 : b.x0, a.y0 < b.y0 ? a.y0 : b.y0,
+        a.x1 > b.x1 ? a.x1 : b.x1, a.y1 > b.y1 ? a.y1 : b.y1,
+    };
+}
+
+static struct ba_bitmap layer_area(const struct ba_layer *l, struct ba_rect at)
+{
+    if (!l->w)
+        return (struct ba_bitmap) {0};
+    int w = l->w + 2 * l->pad_x, h = l->h + 2 * l->pad_y;
+    return (struct ba_bitmap) {
+        .x = at.x0 - l->pad_x, .y = at.y0 - l->pad_y,
+        .w = (w + l->step_x - 1) / l->step_x * l->step_x,
+        .h = (h + l->step_y - 1) / l->step_y * l->step_y,
+    };
+}
+
+static void sketch_edge(struct ba_scratch *s, const struct ba_draw *d, bool box,
+                        struct ba_sketch *out, struct ba_rect *at)
+{
+    if (box) {
+        box_path(s, d);
+        if (ba_sketch_bounds(&s->path, d->crop, at))
+            ba_sketch_path(out, 1, 0, &s->path, at);
+        return;
+    }
+    struct ba_rect side[2];
+    bool some[2];
+    for (int k = 0; k < 2; k++) {
+        border_path(s, d, k);
+        some[k] = ba_sketch_bounds(&s->path, d->crop, &side[k]);
+    }
+    if (!some[0] && !some[1])
+        return;
+    *at = some[0] && some[1] ? join_rects(side[0], side[1]) : side[some[0] ? 0 : 1];
+    if (some[1])
+        ba_sketch_path(out, 1, 1, &s->path, at);
+    border_path(s, d, 0);
+    if (some[0])
+        ba_sketch_path(out, 1, 0, &s->path, at);
+}
+
+static void set_part(struct ba_sketch *s, struct ba_bitmap *b, int part, int layer,
+                     const struct ba_bitmap *hole)
+{
+    if (!b->w)
+        return;
+    s->parts[part] = (struct ba_part) {
+        .w = b->w, .h = b->h, .layer = layer, .hole = -1,
+    };
+    if (hole && hole->w) {
+        s->parts[part].hole = 0;
+        s->parts[part].hole_x = b->x - hole->x;
+        s->parts[part].hole_y = b->y - hole->y;
+    }
+    b->sketch = s;
+    b->part = part;
+}
+
+static void sketch_mask(struct ba_scratch *s, const struct ba_draw *d, struct ba_mask *m)
+{
+    struct plan p = plan_mask(d);
+    struct ba_sketch *k = m->sketch = ba_sketch_new();
+    if (!k)
+        return;
+    struct ba_rect at;
+    struct ba_bitmap fill = {0}, edge = {0};
+    if (p.fill) {
+        fill_path(s, d);
+        if (ba_sketch_bounds(&s->path, d->crop, &at)) {
+            ba_sketch_path(k, 0, 0, &s->path, &at);
+            ba_sketch_blur(&k->layers[0], p.soft_fill ? p.vx : 0, p.soft_fill ? p.vy : 0,
+                           p.soft_fill ? d->filter.be : 0);
+            fill = layer_area(&k->layers[0], at);
+        }
+    }
+    if (p.see_edge || (p.edge && p.see_shadow)) {
+        sketch_edge(s, d, p.box, k, &at);
+        ba_sketch_blur(&k->layers[1], p.vx, p.vy, d->filter.be);
+        edge = layer_area(&k->layers[1], at);
+    }
+    if (p.see_fill) {
+        m->fill = fill;
+        set_part(k, &m->fill, SKETCH_FILL, 0, NULL);
+    }
+    if (p.see_edge && (p.border || !p.box)) {
+        m->border = edge;
+        set_part(k, &m->border, SKETCH_BORDER, 1, p.cut_edge ? &fill : NULL);
+    }
+    if (!p.see_shadow)
+        return;
+    bool holed = p.cut_shadow || (p.cut_edge && !p.in_shadow);
+    double sx = d->filter.shadow_x / 8.0, sy = d->filter.shadow_y / 8.0;
+    int ix = floor(sx), iy = floor(sy);
+    m->shadow_dx = ix;
+    m->shadow_dy = iy;
+    if (ix == sx && iy == sy) {
+        m->shadow_is_fill = !p.edge && p.see_fill;
+        m->shadow_is_border = m->border.sketch && holed == p.cut_edge;
+        if (m->shadow_is_fill || m->shadow_is_border)
+            return;
+    }
+    m->shadow = p.edge ? edge : fill;
+    set_part(k, &m->shadow, SKETCH_SHADOW, p.edge, holed ? &fill : NULL);
+    if (m->shadow.sketch && (ix != sx || iy != sy)) {
+        struct ba_part *part = &k->parts[SKETCH_SHADOW];
+        part->shift_x = sx - ix;
+        part->shift_y = sy - iy;
+        m->shadow.w = ++part->w;
+        m->shadow.h = ++part->h;
+    }
+}
+
 static void mask_job(void *ctx, int i, int worker)
 {
     ASS_Renderer *r = ctx;
     const struct ba_draw *d = &r->draws.v[r->mask_jobs.v[i]];
     struct ba_scratch *s = &r->scratch[worker];
     struct ba_mask *m = d->mask;
-    int flags = d->filter.flags;
-    bool border = flags & MASK_BORDER, box = flags & MASK_BOX;
-    bool edge = border || (box && (flags & MASK_SHADOW));
-    bool see_fill = d->effect || (d->c[0] & 0xff) != 0xff;
-    bool see_edge = edge && (d->c[2] & 0xff) != 0xff;
-    bool see_shadow = (flags & MASK_SHADOW) && (d->c[3] & 0xff) != 0xff;
-    bool in_border = flags & MASK_FILL_IN_BORDER, in_shadow = flags & MASK_FILL_IN_SHADOW;
-    bool cut_edge = edge && !in_border && (see_edge || (!in_shadow && see_shadow));
-    bool cut_shadow = border && in_border && !in_shadow && see_shadow;
-    double vx = variance(d->filter.blur_x), vy = variance(d->filter.blur_y);
-
-    if (see_fill || cut_edge || cut_shadow || (see_shadow && !edge)) {
-        raster_fill(s, d, &m->fill);
-        if (!border || box)
-            ba_bitmap_blur(s, &m->fill, vx, vy, d->filter.be);
+    if (r->want_scene) {
+        sketch_mask(s, d, m);
+        m->ready = true;
+        return;
     }
-    if (see_edge || (edge && see_shadow)) {
-        if (box)
-            raster_box(s, d, &m->border);
-        else
+    struct plan p = plan_mask(d);
+
+    if (p.fill) {
+        fill_path(s, d);
+        ba_raster(s, &m->fill, d->crop);
+        if (p.soft_fill)
+            ba_bitmap_blur(s, &m->fill, p.vx, p.vy, d->filter.be);
+    }
+    if (p.see_edge || (p.edge && p.see_shadow)) {
+        if (p.box) {
+            box_path(s, d);
+            ba_raster(s, &m->border, d->crop);
+        } else {
             raster_border(s, d, &m->border);
-        ba_bitmap_blur(s, &m->border, vx, vy, d->filter.be);
+        }
+        ba_bitmap_blur(s, &m->border, p.vx, p.vy, d->filter.be);
     }
 
-    if (cut_edge && !in_shadow)
+    if (p.cut_edge && !p.in_shadow)
         ba_bitmap_cut(&m->border, &m->fill);
-    if (see_shadow) {
+    if (p.see_shadow) {
         double sx = d->filter.shadow_x / 8.0, sy = d->filter.shadow_y / 8.0;
-        const struct ba_bitmap *src = edge ? &m->border : &m->fill;
+        const struct ba_bitmap *src = p.edge ? &m->border : &m->fill;
         bool whole = !((d->filter.shadow_x | d->filter.shadow_y) & 7);
         struct ba_bitmap holed = {0};
-        if (cut_shadow && copy(&holed, src)) {
+        if (p.cut_shadow && copy(&holed, src)) {
             ba_bitmap_cut(&holed, &m->fill);
             src = &holed;
         }
@@ -274,18 +428,18 @@ static void mask_job(void *ctx, int i, int worker)
         } else if (holed.px) {
             m->shadow = holed;
             holed = (struct ba_bitmap) {0};
-        } else if (!edge) {
+        } else if (!p.edge) {
             m->shadow_is_fill = true;
-        } else if (cut_edge && in_shadow) {
+        } else if (p.cut_edge && p.in_shadow) {
             copy(&m->shadow, src);
         } else {
             m->shadow_is_border = true;
         }
         ba_bitmap_free(&holed);
     }
-    if (cut_edge && in_shadow)
+    if (p.cut_edge && p.in_shadow)
         ba_bitmap_cut(&m->border, &m->fill);
-    if (box && !border && !m->shadow_is_border)
+    if (p.box && !p.border && !m->shadow_is_border)
         ba_bitmap_free(&m->border);
     m->ready = true;
 }
@@ -296,7 +450,19 @@ static void clip_job(void *ctx, int i, int worker)
     struct ba_clip_mask *m = r->clip_jobs.v[i];
     struct ba_scratch *s = &r->scratch[worker];
     add_lod(clean_path(s), m->lod, m->m, 0, 0);
-    ba_raster(s, &m->b, m->crop);
+    struct ba_rect at;
+    if (!r->want_scene) {
+        ba_raster(s, &m->b, m->crop);
+    } else if (ba_sketch_bounds(&s->path, m->crop, &at)) {
+        struct ba_sketch *k = ba_sketch_new();
+        if (k && ba_sketch_path(k, 0, 0, &s->path, &at)) {
+            ba_sketch_blur(&k->layers[0], 0, 0, 0);
+            m->b = layer_area(&k->layers[0], at);
+            set_part(k, &m->b, SKETCH_FILL, 0, NULL);
+        } else {
+            ba_sketch_unref(k);
+        }
+    }
     m->ready = true;
 }
 
@@ -338,11 +504,51 @@ struct ba_clipped *ba_clip_bitmap(ASS_Renderer *r, const struct ba_bitmap *src, 
     return c;
 }
 
+static void sketch_cut(struct ba_clipped *c)
+{
+    const struct ba_bitmap *a = c->src, *clip = &c->clip->b;
+    struct ba_rect at = {a->x, a->y, a->x + a->w, a->y + a->h};
+    int x = clip->x - c->dx, y = clip->y - c->dy;
+    if (!c->inverse) {
+        at.x0 = at.x0 > x ? at.x0 : x;
+        at.y0 = at.y0 > y ? at.y0 : y;
+        at.x1 = at.x1 < x + clip->w ? at.x1 : x + clip->w;
+        at.y1 = at.y1 < y + clip->h ? at.y1 : y + clip->h;
+    }
+    if (at.x0 >= at.x1 || at.y0 >= at.y1)
+        return;
+    if (!clip->sketch) {
+        c->b = *a;
+        ba_sketch_ref(a->sketch);
+        return;
+    }
+    struct ba_sketch *k = ba_sketch_new();
+    if (!k)
+        return;
+    k->src = ba_sketch_ref(a->sketch);
+    k->clip = ba_sketch_ref(clip->sketch);
+    k->src_part = a->part;
+    k->src_x = at.x0 - a->x;
+    k->src_y = at.y0 - a->y;
+    k->clip_x = at.x0 - x;
+    k->clip_y = at.y0 - y;
+    k->inverse = c->inverse;
+    c->b = (struct ba_bitmap) {
+        .x = at.x0, .y = at.y0, .w = at.x1 - at.x0, .h = at.y1 - at.y0,
+    };
+    set_part(k, &c->b, SKETCH_FILL, 0, NULL);
+}
+
 static void cut_job(void *ctx, int i, int worker)
 {
     (void) worker;
     ASS_Renderer *r = ctx;
     struct ba_clipped *c = r->cut_jobs.v[i];
+    if (r->want_scene) {
+        sketch_cut(c);
+        c->ready = true;
+        return;
+    }
     c->ready = ba_bitmap_mul(&c->b, c->src, &c->clip->b, -c->dx, -c->dy, c->inverse);
 }
 

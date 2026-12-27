@@ -537,9 +537,17 @@ static void emit(ASS_Renderer *r, const struct ba_sprite *sp, const struct ba_bi
     if (!img)
         return;
     size_t row = y0 - sp->shift - oy;
+    if (r->want_scene) {
+        struct ba_mark *mark = ba_push(&r->marks[r->cur_images]);
+        if (!mark) {
+            r->images[r->cur_images].n--;
+            return;
+        }
+        *mark = (struct ba_mark) {b->sketch, b->part, at.x0 - ox, row};
+    }
     *img = (ASS_Image) {
         .w = at.x1 - at.x0, .h = y1 - y0, .stride = b->stride,
-        .bitmap = b->px + row * b->stride + (at.x0 - ox),
+        .bitmap = b->px ? b->px + row * b->stride + (at.x0 - ox) : NULL,
         .color = color, .dst_x = at.x0, .dst_y = y0, .type = type,
     };
 }
@@ -570,7 +578,7 @@ static struct ba_rect meet(struct ba_rect a, struct ba_rect b)
 static void draw_bitmap(ASS_Renderer *r, const struct ba_sprite *sp, const struct ba_bitmap *b,
                         int dx, int dy, const uint32_t c[2], int brk, int type)
 {
-    if (!b->px)
+    if (ba_bitmap_empty(b))
         return;
     int x = b->x + dx, y = b->y + dy;
     struct ba_rect all = {.x0 = x, .y0 = y, .x1 = x + b->w, .y1 = y + b->h};
@@ -632,7 +640,7 @@ static struct surface surface_of(const struct ba_draw *d, enum layer layer)
         if (!d->effect && (d->c[0] & 0xff) == 0xff)
             s.b = NULL;
     }
-    if (s.b && !s.b->px)
+    if (s.b && ba_bitmap_empty(s.b))
         s.b = NULL;
     return s;
 }
@@ -792,6 +800,32 @@ static void draw_background(ASS_Renderer *r, const struct ba_sprite *sp)
     emit(r, sp, &b, at, sp->back_color, IMAGE_TYPE_SHADOW, at.x0, at.y0);
 }
 
+static ASS_Scene *make_scene(const ASS_Renderer *r)
+{
+    int n = r->images[r->cur_images].n;
+    ASS_Scene *scene = calloc(1, sizeof(*scene));
+    if (!scene)
+        return NULL;
+    scene->refs = 1;
+    scene->parts = malloc((n + 1) * sizeof(*scene->parts));
+    scene->sketches = malloc((n + 1) * sizeof(*scene->sketches));
+    if (!scene->parts || !scene->sketches) {
+        ass_scene_unref(scene);
+        return NULL;
+    }
+    for (int i = 0; i < n; i++) {
+        const ASS_Image *img = &r->images[r->cur_images].v[i];
+        const struct ba_mark *mark = &r->marks[r->cur_images].v[i];
+        scene->parts[i] = (ASS_ScenePart) {
+            .src_x = mark->x, .src_y = mark->y, .dst_x = img->dst_x, .dst_y = img->dst_y,
+            .w = img->w, .h = img->h, .color = img->color, .part = mark->part,
+        };
+        scene->sketches[i] = mark->sketch ? ba_sketch_ref(mark->sketch) : NULL;
+    }
+    scene->n = n;
+    return scene;
+}
+
 static int compare_frames(const ASS_Renderer *r)
 {
     const ASS_Image *a = r->images[!r->cur_images].v, *b = r->images[r->cur_images].v;
@@ -801,6 +835,10 @@ static int compare_frames(const ASS_Renderer *r)
     for (int i = 0; i < n; i++) {
         if (a[i].w != b[i].w || a[i].h != b[i].h || a[i].stride != b[i].stride ||
             a[i].color != b[i].color || a[i].bitmap != b[i].bitmap)
+            return 2;
+        const struct ba_mark *m = r->marks[0].v + i, *o = r->marks[1].v + i;
+        if (r->want_scene && (m->sketch != o->sketch || m->part != o->part ||
+                              m->x != o->x || m->y != o->y))
             return 2;
         if (a[i].dst_x != b[i].dst_x || a[i].dst_y != b[i].dst_y)
             diff = 1;
@@ -928,7 +966,7 @@ static bool start_frame(ASS_Renderer *r, ASS_Track *track, long long now)
 ASS_Image *ass_render_frame(ASS_Renderer *r, ASS_Track *track, long long now, int *change)
 {
     r->cur_images = !r->cur_images;
-    r->images[r->cur_images].n = 0;
+    r->images[r->cur_images].n = r->marks[r->cur_images].n = 0;
     drop_pictures(r, r->cur_images);
     r->frame++;
     trim_caches(r);
@@ -959,8 +997,13 @@ ASS_Image *ass_render_frame(ASS_Renderer *r, ASS_Track *track, long long now, in
     ASS_Image *img = r->images[r->cur_images].v;
     for (int i = 0; i + 1 < n; i++)
         img[i].next = &img[i + 1];
+    int diff = compare_frames(r);
     if (change)
-        *change = compare_frames(r);
+        *change = diff;
+    if (r->want_scene && (diff || !r->scene)) {
+        ass_scene_unref(r->scene);
+        r->scene = make_scene(r);
+    }
     r->forget = false;
     if (track->parser_priv->prune_delay >= 0)
         ass_prune_events(track, now - track->parser_priv->prune_delay);
@@ -1021,6 +1064,7 @@ void ass_renderer_done(ASS_Renderer *r)
         return;
     ba_pool_free(r->pool);
     drop_kept(r);
+    ass_scene_unref(r->scene);
     drop_pictures(r, 0);
     drop_pictures(r, 1);
     for (int i = 0; i < r->n_scratch; i++)
@@ -1037,7 +1081,7 @@ void ass_renderer_done(ASS_Renderer *r)
     void *lists[] = {
         r->desks, r->pending.v, r->draws.v, r->sprites.v,
         r->stroke_jobs.v, r->lod_jobs.v, r->mask_jobs.v, r->clip_jobs.v, r->cut_jobs.v,
-        r->active.v, r->images[0].v, r->images[1].v,
+        r->active.v, r->images[0].v, r->images[1].v, r->marks[0].v, r->marks[1].v,
         r->pictures[0].v, r->pictures[1].v, r->slots.v, r->solid,
         r->index.order, r->index.max_end, r->kept.v, r->user_style.FontName,
     };
@@ -1193,6 +1237,21 @@ ASS_Picture *ass_get_pictures(ASS_Renderer *r)
     for (int i = 0; i + 1 < n; i++)
         p[i].pic.next = &p[i + 1].pic;
     return n ? &p->pic : NULL;
+}
+
+void ass_set_scenes(ASS_Renderer *r, int enable)
+{
+    if (r->want_scene == !!enable)
+        return;
+    r->want_scene = enable;
+    r->stale = true;
+    ass_scene_unref(r->scene);
+    r->scene = NULL;
+}
+
+ASS_Scene *ass_get_scene(ASS_Renderer *r)
+{
+    return r->scene ? ass_scene_ref(r->scene) : NULL;
 }
 
 void ass_set_threads(ASS_Renderer *r, int threads)
