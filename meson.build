@@ -42,7 +42,7 @@ map = meson.current_source_dir() / 'src/exports.map'
 link_args = cc.get_supported_link_arguments('-Wl,--version-script=' + map)
 
 betterass = library(name,
-    'src/eval.c', 'src/font.c', 'src/layout.c', 'src/library.c', 'src/map.c', 'src/mask.c',
+    'src/eval.c', 'src/font.c', 'src/index.c', 'src/layout.c', 'src/library.c', 'src/map.c', 'src/mask.c',
     'src/mosaic.c', 'src/num.c', 'src/outline.c', 'src/path.c', 'src/pool.c', 'src/program.c',
     'src/raster.c', 'src/render.c', 'src/sheet.c', 'src/sketch.c', 'src/track.c', gpu_src,
     include_directories: [inc, include_directories('src')],

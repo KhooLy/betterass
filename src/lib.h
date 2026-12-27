@@ -30,6 +30,14 @@ enum ba_section {
     SEC_NONE, SEC_INFO, SEC_STYLES, SEC_EVENTS, SEC_FONTS,
 };
 
+struct ba_index {
+    int *order;
+    long long *max_end;
+    int n, leaves;
+    uint64_t generation;
+    bool checked;
+};
+
 struct parser_priv {
     enum ba_section section;
     unsigned headers;
@@ -51,6 +59,7 @@ struct parser_priv {
     int n_fields;
 
     uint64_t generation;
+    struct ba_index index;
     struct ba_unpacker *unpacker;
 };
 

@@ -5,6 +5,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "index.h"
 #include "render.h"
 
 #define SHAPE_LIMIT 20000
@@ -55,87 +56,9 @@ static bool positioned(ASS_Renderer *r, const ASS_Event *event)
     return false;
 }
 
-struct by_start {
-    uint64_t start;
-    long long end;
-    int i;
-};
-
-static long long event_end(const ASS_Event *e)
+static void collect(ASS_Renderer *r, const struct ba_index *x, int node, int from, int size,
+                    int end, long long after)
 {
-    return e->Start + e->Duration;
-}
-
-static struct by_start *sort_by_start(struct by_start *v, struct by_start *spare, int n)
-{
-    uint64_t low = UINT64_MAX, high = 0;
-    for (int i = 0; i < n; i++) {
-        low = v[i].start < low ? v[i].start : low;
-        high = v[i].start > high ? v[i].start : high;
-    }
-    for (int shift = 0; shift < 64 && (high - low) >> shift; shift += 11) {
-        int at[2048] = {0}, sum = 0;
-        for (int i = 0; i < n; i++)
-            at[(v[i].start - low) >> shift & 2047]++;
-        for (int i = 0; i < 2048; i++) {
-            int count = at[i];
-            at[i] = sum;
-            sum += count;
-        }
-        for (int i = 0; i < n; i++)
-            spare[at[(v[i].start - low) >> shift & 2047]++] = v[i];
-        struct by_start *swap = v;
-        v = spare;
-        spare = swap;
-    }
-    return v;
-}
-
-static bool index_events(ASS_Renderer *r)
-{
-    ASS_Track *t = r->track;
-    struct ba_index *x = &r->index;
-    int n = t->n_events;
-    if (x->order && x->track == t && x->events == t->events && x->n_events == n &&
-        x->generation == t->parser_priv->generation)
-        return true;
-    r->ahead_at = 0;
-    free(x->order);
-    free(x->max_end);
-    *x = (struct ba_index) {t, t->events, n, t->parser_priv->generation};
-    x->leaves = 1;
-    while (x->leaves < n)
-        x->leaves *= 2;
-    struct by_start *room = malloc(2 * (size_t) n * sizeof(*room));
-    x->order = malloc(n * sizeof(*x->order));
-    x->max_end = malloc(2 * (size_t) x->leaves * sizeof(*x->max_end));
-    if (!room || !x->order || !x->max_end) {
-        free(room);
-        free(x->order);
-        x->order = NULL;
-        return false;
-    }
-    for (int i = 0; i < n; i++) {
-        const ASS_Event *e = &t->events[i];
-        room[i] = (struct by_start) {(uint64_t) e->Start ^ 1ull << 63, event_end(e), i};
-    }
-    const struct by_start *sorted = sort_by_start(room, room + n, n);
-    for (int i = 0; i < x->leaves; i++) {
-        if (i < n)
-            x->order[i] = sorted[i].i;
-        x->max_end[x->leaves + i] = i < n ? sorted[i].end : LLONG_MIN;
-    }
-    for (int i = x->leaves - 1; i > 0; i--) {
-        long long a = x->max_end[2 * i], b = x->max_end[2 * i + 1];
-        x->max_end[i] = a > b ? a : b;
-    }
-    free(room);
-    return true;
-}
-
-static void collect(ASS_Renderer *r, int node, int from, int size, int end, long long after)
-{
-    const struct ba_index *x = &r->index;
     if (from >= end || x->max_end[node] <= after)
         return;
     if (size == 1) {
@@ -144,38 +67,17 @@ static void collect(ASS_Renderer *r, int node, int from, int size, int end, long
             *slot = x->order[from];
         return;
     }
-    collect(r, 2 * node, from, size / 2, end, after);
-    collect(r, 2 * node + 1, from + size / 2, size / 2, end, after);
-}
-
-static int started_by(const ASS_Renderer *r, long long now)
-{
-    int lo = 0, hi = r->index.n_events;
-    while (lo < hi) {
-        int mid = (lo + hi) / 2;
-        if (r->track->events[r->index.order[mid]].Start <= now)
-            lo = mid + 1;
-        else
-            hi = mid;
-    }
-    return lo;
+    collect(r, x, 2 * node, from, size / 2, end, after);
+    collect(r, x, 2 * node + 1, from + size / 2, size / 2, end, after);
 }
 
 static void find_overlapping(ASS_Renderer *r, long long after)
 {
     ASS_Track *t = r->track;
     r->active.n = 0;
-    if (index_events(r)) {
-        collect(r, 1, 0, r->index.leaves, started_by(r, r->now), after);
-        return;
-    }
-    for (int i = 0; i < t->n_events; i++) {
-        if (t->events[i].Start > r->now || event_end(&t->events[i]) <= after)
-            continue;
-        int *slot = ba_push(&r->active);
-        if (slot)
-            *slot = i;
-    }
+    const struct ba_index *x = ba_index_of(t);
+    if (x)
+        collect(r, x, 1, 0, x->leaves, ba_index_started(x, t, r->now), after);
 }
 
 static uint64_t fold(uint64_t h, const void *data, size_t len)
@@ -457,7 +359,7 @@ static void prepare_event(void *ctx, int i, int worker)
     if (clock_ms() > r->ahead_until)
         return;
     __atomic_add_fetch(&r->ahead_done, 1, __ATOMIC_RELAXED);
-    ASS_Event *e = &r->track->events[r->index.order[r->ahead_at + i]];
+    ASS_Event *e = &r->track->events[r->track->parser_priv->index.order[r->ahead_at + i]];
     if (!e->Text || e->Style < 0 || e->Style >= r->track->n_styles || ba_sheet_of(e))
         return;
     struct ba_kept *k = kept_of(r, e);
@@ -471,9 +373,14 @@ static void prepare_event(void *ctx, int i, int worker)
 
 static void prepare_ahead(ASS_Renderer *r, double began)
 {
-    if (r->stateless || !r->index.order)
+    const struct ba_index *x = r->stateless ? NULL : ba_index_of(r->track);
+    if (!x)
         return;
-    int from = started_by(r, r->now), to = started_by(r, r->now + AHEAD_MS);
+    int from = ba_index_started(x, r->track, r->now);
+    int to = ba_index_started(x, r->track, r->now + AHEAD_MS);
+    if (r->ahead_for != x->generation)
+        r->ahead_at = 0;
+    r->ahead_for = x->generation;
     if (r->ahead_at < from || r->ahead_at > to)
         r->ahead_at = from;
     double now = clock_ms(), room = FRAME_BUDGET - (now - began);
@@ -1241,7 +1148,7 @@ void ass_renderer_done(ASS_Renderer *r)
         r->stroke_jobs.v, r->lod_jobs.v, r->mask_jobs.v, r->clip_jobs.v, r->cut_jobs.v,
         r->active.v, r->images[0].v, r->images[1].v, r->marks[0].v, r->marks[1].v,
         r->pictures[0].v, r->pictures[1].v, r->slots.v, r->solid,
-        r->index.order, r->index.max_end, r->kept.v, r->user_style.FontName,
+        r->kept.v, r->user_style.FontName,
     };
     for (size_t i = 0; i < sizeof(lists) / sizeof(lists[0]); i++)
         free(lists[i]);

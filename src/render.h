@@ -174,16 +174,6 @@ struct ba_kept {
 
 #define BA_VEC(type) struct { type *v; int n, cap; }
 
-struct ba_index {
-    const ASS_Track *track;
-    const ASS_Event *events;
-    int n_events;
-    uint64_t generation;
-    int *order;
-    long long *max_end;
-    int leaves;
-};
-
 struct ba_settings {
     int frame_w, frame_h, storage_w, storage_h;
     int left, right, top, bottom;
@@ -278,7 +268,7 @@ struct ass_renderer {
     uint64_t kept_for, config;
     uint32_t trimmed;
 
-    struct ba_index index;
+    uint64_t ahead_for;
     int ahead_at, ahead_done;
     double ahead_until;
     bool stateless, history_dependent;

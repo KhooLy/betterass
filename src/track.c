@@ -9,6 +9,7 @@
 #include <iconv.h>
 #endif
 
+#include "index.h"
 #include "lib.h"
 #include "sheet.h"
 #include "num.h"
@@ -249,7 +250,7 @@ void ass_free_style(ASS_Track *track, int sid)
     free(track->styles[sid].FontName);
 }
 
-void ass_free_event(ASS_Track *track, int eid)
+static void drop_event(ASS_Track *track, int eid)
 {
     ASS_Event *event = &track->events[eid];
     free(event->Name);
@@ -258,6 +259,11 @@ void ass_free_event(ASS_Track *track, int eid)
     if (ba_sheet_of(event))
         ba_sheet_drop(track, ba_sheet_of(event));
     free(event->render_priv);
+}
+
+void ass_free_event(ASS_Track *track, int eid)
+{
+    drop_event(track, eid);
     new_generation(track);
 }
 
@@ -320,6 +326,7 @@ void ass_free_track(ASS_Track *track)
     if (!track)
         return;
     ba_sheets_stop(track);
+    ba_index_free(&track->parser_priv->index);
     for (int i = 0; i < track->n_styles; i++)
         ass_free_style(track, i);
     for (int i = 0; i < track->n_events; i++)
@@ -918,7 +925,7 @@ void ass_process_chunk(ASS_Track *track, const char *data, int size,
             return;
         }
     }
-    ass_free_event(track, eid);
+    drop_event(track, eid);
     track->n_events--;
     free(s);
 }
@@ -1042,6 +1049,8 @@ static ASS_Track *read_script(ASS_Library *lib, char *text)
         return NULL;
     }
     ass_process_force_style(track);
+    ba_index_of(track);
+    track->parser_priv->index.checked = false;
     return track;
 }
 
