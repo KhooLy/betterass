@@ -5,7 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#ifdef HY_ICONV
+#ifdef BA_ICONV
 #include <iconv.h>
 #endif
 
@@ -99,15 +99,15 @@ static void set_string(char **dst, const char *src)
 static int32_t header_int(const char *s)
 {
     int base = 10;
-    if (!hy_ncasecmp(s, "&h", 2) || !hy_ncasecmp(s, "0x", 2)) {
+    if (!ba_ncasecmp(s, "&h", 2) || !ba_ncasecmp(s, "0x", 2)) {
         s += 2;
         base = 16;
     }
-    s = hy_skip_ws(s);
+    s = ba_skip_ws(s);
     bool neg = *s == '-';
     if (*s == '-' || *s == '+')
         s++;
-    if (base == 16 && !hy_ncasecmp(s, "0x", 2))
+    if (base == 16 && !ba_ncasecmp(s, "0x", 2))
         s += 2;
 
     uint32_t v = 0;
@@ -130,8 +130,8 @@ static uint32_t header_color(const char *s)
 
 static int header_bool(const char *s)
 {
-    s = hy_skip_ws(s);
-    return !hy_ncasecmp(s, "yes", 3) || strtol(s, NULL, 10) > 0;
+    s = ba_skip_ws(s);
+    return !ba_ncasecmp(s, "yes", 3) || strtol(s, NULL, 10) > 0;
 }
 
 static ASS_YCbCrMatrix header_matrix(const char *s)
@@ -146,14 +146,14 @@ static ASS_YCbCrMatrix header_matrix(const char *s)
         {"tv.240m", YCBCR_SMPTE240M_TV}, {"pc.240m", YCBCR_SMPTE240M_PC},
         {"tv.fcc", YCBCR_FCC_TV}, {"pc.fcc", YCBCR_FCC_PC},
     };
-    s = hy_skip_ws(s);
+    s = ba_skip_ws(s);
     size_t len = strlen(s);
     if (!len)
         return YCBCR_DEFAULT;
     while (len && (s[len - 1] == ' ' || s[len - 1] == '\t'))
         len--;
     for (size_t i = 0; i < sizeof(known) / sizeof(known[0]); i++) {
-        if (strlen(known[i].name) == len && !hy_ncasecmp(s, known[i].name, len))
+        if (strlen(known[i].name) == len && !ba_ncasecmp(s, known[i].name, len))
             return known[i].id;
     }
     return YCBCR_UNKNOWN;
@@ -176,7 +176,7 @@ static long long timecode(const char *s)
     return ((v[0] * 60LL + v[1]) * 60 + v[2]) * 1000 + v[3] * 10LL;
 }
 
-int hy_numpad_align(int v)
+int ba_numpad_align(int v)
 {
     if (v == INT_MIN)
         v = 2;
@@ -188,7 +188,7 @@ int hy_numpad_align(int v)
 
 static char *next_token(char **str, bool rtrim)
 {
-    char *start = (char *) hy_skip_ws(*str);
+    char *start = (char *) ba_skip_ws(*str);
     if (!*start) {
         *str = start;
         return NULL;
@@ -249,8 +249,6 @@ void ass_free_event(ASS_Track *track, int eid)
     free(event->Name);
     free(event->Effect);
     free(event->Text);
-    if (event->render_priv)
-        hy_program_free(event->render_priv->prog);
     free(event->render_priv);
     track->parser_priv->generation++;
 }
@@ -333,13 +331,13 @@ static int find_style(ASS_Track *track, const char *name)
 {
     while (*name == '*')
         name++;
-    if (!hy_casecmp(name, "Default"))
+    if (!ba_casecmp(name, "Default"))
         name = "Default";
     for (int i = track->n_styles - 1; i >= 0; i--) {
         if (!strcmp(track->styles[i].Name, name))
             return i;
     }
-    hy_msg(track->library, 2, "no style named '%s' found, using '%s'", name,
+    ba_msg(track->library, 2, "no style named '%s' found, using '%s'", name,
            track->styles[track->default_style].Name);
     return track->default_style;
 }
@@ -355,7 +353,7 @@ static void load_event_fields(ASS_Track *track)
     while (fmt && pp->n_fields < 32 && (name = next_token(&q, true))) {
         uint8_t id = EV_IGNORED;
         for (size_t i = 0; i < sizeof(event_fields) / sizeof(event_fields[0]); i++) {
-            if (!hy_casecmp(name, event_fields[i].name))
+            if (!ba_casecmp(name, event_fields[i].name))
                 id = event_fields[i].id;
         }
         pp->fields[pp->n_fields++] = id;
@@ -409,7 +407,7 @@ static void set_style_field(ASS_Style *style, const char *name,
 {
     for (size_t i = 0; i < sizeof(style_fields) / sizeof(style_fields[0]); i++) {
         const struct style_field *f = &style_fields[i];
-        if (hy_casecmp(name, f->name))
+        if (ba_casecmp(name, f->name))
             continue;
         if (forced ? f->kind == VAL_NAME : f->force_only)
             return;
@@ -423,7 +421,7 @@ static void set_style_field(ASS_Style *style, const char *name,
         case VAL_STR:   set_string(dst, value); break;
         case VAL_COLOR: *(uint32_t *) dst = header_color(value); break;
         case VAL_INT:   *(int *) dst = header_int(value); break;
-        case VAL_NUM:   *(double *) dst = hy_strtod(value, NULL); break;
+        case VAL_NUM:   *(double *) dst = ba_strtod(value, NULL); break;
         }
         return;
     }
@@ -453,17 +451,17 @@ static void parse_style(ASS_Track *track, char *p)
     int32_t alpha = 0;
     char *q = fmt, *name, *value;
     while ((name = next_token(&q, true)) && (value = next_token(&p, false))) {
-        if (!hy_casecmp(name, "AlphaLevel")) {
+        if (!ba_casecmp(name, "AlphaLevel")) {
             alpha = header_int(value);
             continue;
         }
         set_style_field(style, name, value, false);
-        if (ssa && !hy_casecmp(name, "BackColour"))
+        if (ssa && !ba_casecmp(name, "BackColour"))
             style->OutlineColour = style->BackColour;
-        if (hy_casecmp(name, "Alignment"))
+        if (ba_casecmp(name, "Alignment"))
             continue;
         if (track->track_type == TRACK_TYPE_ASS)
-            style->Alignment = hy_numpad_align(style->Alignment);
+            style->Alignment = ba_numpad_align(style->Alignment);
         else if (style->Alignment == 8)
             style->Alignment = 3;
         else if (style->Alignment == 4)
@@ -497,7 +495,7 @@ static void parse_style(ASS_Track *track, char *p)
 
 static bool next_format_name(const char **p, const char **name, size_t *len)
 {
-    const char *s = hy_skip_ws(*p);
+    const char *s = ba_skip_ws(*p);
     if (!*s) {
         *p = s;
         return false;
@@ -520,7 +518,7 @@ static bool same_format(const char *a, const char *b)
         bool more_b = next_format_name(&b, &nb, &lb);
         if (!more_a || !more_b)
             return more_a == more_b;
-        if (la != lb || hy_ncasecmp(na, nb, la))
+        if (la != lb || ba_ncasecmp(na, nb, la))
             return false;
     }
 }
@@ -542,10 +540,10 @@ static bool starts(const char *s, const char *prefix)
 static void styles_line(ASS_Track *track, char *s)
 {
     if (starts(s, "Format:")) {
-        set_format(track, &track->style_format, hy_skip_ws(s + 7),
+        set_format(track, &track->style_format, ba_skip_ws(s + 7),
                    ass_styles, ssa_styles);
     } else if (starts(s, "Style:")) {
-        parse_style(track, (char *) hy_skip_ws(s + 6));
+        parse_style(track, (char *) ba_skip_ws(s + 6));
     }
 }
 
@@ -578,7 +576,7 @@ static void info_line(ASS_Track *track, char *s)
     } else if (starts(s, "LayoutResY:")) {
         track->LayoutResY = header_int(s + 11);
     } else if (starts(s, "Timer:")) {
-        track->Timer = hy_strtod(s + 6, NULL);
+        track->Timer = ba_strtod(s + 6, NULL);
     } else if (starts(s, "WrapStyle:")) {
         track->WrapStyle = header_int(s + 10);
     } else if (starts(s, "ScaledBorderAndShadow:")) {
@@ -619,7 +617,7 @@ static void note_end(ASS_Track *track, const ASS_Event *event)
 static void events_line(ASS_Track *track, char *s)
 {
     if (starts(s, "Format:")) {
-        set_format(track, &track->event_format, hy_skip_ws(s + 7),
+        set_format(track, &track->event_format, ba_skip_ws(s + 7),
                    ass_events, ssa_events);
         bool ffmpeg_sub = track->parser_priv->headers ==
             (HDR_SCRIPTTYPE | HDR_PLAYRESX | HDR_PLAYRESY | HDR_FFMPEG);
@@ -632,7 +630,7 @@ static void events_line(ASS_Track *track, char *s)
         int eid = track->event_format ? ass_alloc_event(track) : -1;
         if (eid < 0)
             return;
-        char *body = (char *) hy_skip_ws(s + 9);
+        char *body = (char *) ba_skip_ws(s + 9);
         if (parse_event(track, &track->events[eid], body, 0)) {
             note_end(track, &track->events[eid]);
         } else {
@@ -668,7 +666,7 @@ static void fonts_line(ASS_Track *track, char *s)
     if (starts(s, "fontname:")) {
         if (pp->font_name)
             finish_font(track);
-        pp->font_name = strdup(hy_skip_ws(s + 9));
+        pp->font_name = strdup(ba_skip_ws(s + 9));
         return;
     }
     if (!pp->font_name)
@@ -691,23 +689,23 @@ static void fonts_line(ASS_Track *track, char *s)
 static void script_line(ASS_Track *track, char *s)
 {
     struct parser_priv *pp = track->parser_priv;
-    s = (char *) hy_skip_ws(s);
+    s = (char *) ba_skip_ws(s);
     if (*s == '[') {
-        if (!hy_ncasecmp(s, "[Script Info]", 13)) {
+        if (!ba_ncasecmp(s, "[Script Info]", 13)) {
             pp->section = SEC_INFO;
             return;
-        } else if (!hy_ncasecmp(s, "[V4 Styles]", 11)) {
+        } else if (!ba_ncasecmp(s, "[V4 Styles]", 11)) {
             pp->section = SEC_STYLES;
             track->track_type = TRACK_TYPE_SSA;
             return;
-        } else if (!hy_ncasecmp(s, "[V4+ Styles]", 12)) {
+        } else if (!ba_ncasecmp(s, "[V4+ Styles]", 12)) {
             pp->section = SEC_STYLES;
             track->track_type = TRACK_TYPE_ASS;
             return;
-        } else if (!hy_ncasecmp(s, "[Events]", 8)) {
+        } else if (!ba_ncasecmp(s, "[Events]", 8)) {
             pp->section = SEC_EVENTS;
             return;
-        } else if (!hy_ncasecmp(s, "[Fonts]", 7)) {
+        } else if (!ba_ncasecmp(s, "[Fonts]", 7)) {
             pp->section = SEC_FONTS;
             return;
         }
@@ -774,23 +772,23 @@ void ass_process_codec_private(ASS_Track *track, const char *data, int size)
 
 static void force_header(ASS_Track *track, const char *name, const char *value)
 {
-    if (!hy_casecmp(name, "PlayResX"))
+    if (!ba_casecmp(name, "PlayResX"))
         track->PlayResX = header_int(value);
-    else if (!hy_casecmp(name, "PlayResY"))
+    else if (!ba_casecmp(name, "PlayResY"))
         track->PlayResY = header_int(value);
-    else if (!hy_casecmp(name, "LayoutResX"))
+    else if (!ba_casecmp(name, "LayoutResX"))
         track->LayoutResX = header_int(value);
-    else if (!hy_casecmp(name, "LayoutResY"))
+    else if (!ba_casecmp(name, "LayoutResY"))
         track->LayoutResY = header_int(value);
-    else if (!hy_casecmp(name, "Timer"))
-        track->Timer = hy_strtod(value, NULL);
-    else if (!hy_casecmp(name, "WrapStyle"))
+    else if (!ba_casecmp(name, "Timer"))
+        track->Timer = ba_strtod(value, NULL);
+    else if (!ba_casecmp(name, "WrapStyle"))
         track->WrapStyle = header_int(value);
-    else if (!hy_casecmp(name, "ScaledBorderAndShadow"))
+    else if (!ba_casecmp(name, "ScaledBorderAndShadow"))
         track->ScaledBorderAndShadow = header_bool(value);
-    else if (!hy_casecmp(name, "Kerning"))
+    else if (!ba_casecmp(name, "Kerning"))
         track->Kerning = header_bool(value);
-    else if (!hy_casecmp(name, "YCbCr Matrix"))
+    else if (!ba_casecmp(name, "YCbCr Matrix"))
         track->YCbCrMatrix = header_matrix(value);
 }
 
@@ -809,9 +807,9 @@ void ass_process_force_style(ASS_Track *track)
         if (dot)
             *dot = 0;
         for (int i = 0; i < track->n_styles; i++) {
-            if (dot && hy_casecmp(track->styles[i].Name, name))
+            if (dot && ba_casecmp(track->styles[i].Name, name))
                 continue;
-            if (!hy_casecmp(field, "AlphaLevel")) {
+            if (!ba_casecmp(field, "AlphaLevel")) {
                 int32_t alpha = header_int(value);
                 set_alpha(&track->styles[i], alpha, alpha);
             } else {
@@ -866,7 +864,7 @@ void ass_process_chunk(ASS_Track *track, const char *data, int size,
 {
     struct parser_priv *pp = track->parser_priv;
     if (!track->event_format) {
-        hy_msg(track->library, 2, "Event format header missing");
+        ba_msg(track->library, 2, "Event format header missing");
         return;
     }
     if (pp->check_readorder && !pp->seen) {
@@ -965,7 +963,7 @@ int ass_track_set_feature(ASS_Track *track, ASS_Feature feature, int enable)
     return 0;
 }
 
-void hy_track_defaults(ASS_Track *track)
+void ba_track_defaults(ASS_Track *track)
 {
     int x = track->PlayResX, y = track->PlayResY;
     if (x > 0 && y > 0)
@@ -1029,12 +1027,12 @@ static ASS_Track *read_script(ASS_Library *lib, char *text)
     return track;
 }
 
-#ifdef HY_ICONV
+#ifdef BA_ICONV
 static char *recode(ASS_Library *lib, char *data, size_t size, const char *codepage)
 {
     iconv_t cd = iconv_open("UTF-8", codepage);
     if (cd == (iconv_t) -1) {
-        hy_msg(lib, 1, "Cannot convert from codepage '%s'", codepage);
+        ba_msg(lib, 1, "Cannot convert from codepage '%s'", codepage);
         return NULL;
     }
     size_t cap = size + 64, used = 0;
@@ -1069,7 +1067,7 @@ static char *read_whole(ASS_Library *lib, const char *path, size_t *size)
 {
     FILE *f = fopen(path, "rb");
     if (!f) {
-        hy_msg(lib, 2, "Cannot open '%s'", path);
+        ba_msg(lib, 2, "Cannot open '%s'", path);
         return NULL;
     }
     char *buf = NULL;
@@ -1095,7 +1093,7 @@ static char *read_recoded(ASS_Library *lib, const char *path, const char *codepa
 {
     size_t size = 0;
     char *buf = read_whole(lib, path, &size);
-#ifdef HY_ICONV
+#ifdef BA_ICONV
     if (buf && codepage) {
         char *utf8 = recode(lib, buf, size, codepage);
         free(buf);
@@ -1113,7 +1111,7 @@ ASS_Track *ass_read_memory(ASS_Library *lib, char *buf, size_t size,
     if (!buf)
         return NULL;
     char *text;
-#ifdef HY_ICONV
+#ifdef BA_ICONV
     if (codepage)
         text = recode(lib, buf, size, codepage);
     else
@@ -1147,7 +1145,7 @@ int ass_read_styles(ASS_Track *track, const char *path, const char *codepage)
     char *text = read_recoded(track->library, path, codepage);
     if (!text)
         return 1;
-    enum hy_section old = track->parser_priv->section;
+    enum ba_section old = track->parser_priv->section;
     track->parser_priv->section = SEC_STYLES;
     parse_script(track, text);
     track->parser_priv->section = old;

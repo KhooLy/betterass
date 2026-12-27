@@ -16,7 +16,7 @@ static void print_msg(int level, const char *fmt, va_list args, void *data)
     fputc('\n', stderr);
 }
 
-void hy_msg(ASS_Library *lib, int level, const char *fmt, ...)
+void ba_msg(ASS_Library *lib, int level, const char *fmt, ...)
 {
     va_list args;
     va_start(args, fmt);
@@ -29,7 +29,7 @@ static int lower(int c)
     return c >= 'A' && c <= 'Z' ? c + 32 : c;
 }
 
-int hy_ncasecmp(const char *a, const char *b, size_t n)
+int ba_ncasecmp(const char *a, const char *b, size_t n)
 {
     for (; n; n--, a++, b++) {
         int d = lower((uint8_t) *a) - lower((uint8_t) *b);
@@ -39,9 +39,9 @@ int hy_ncasecmp(const char *a, const char *b, size_t n)
     return 0;
 }
 
-int hy_casecmp(const char *a, const char *b)
+int ba_casecmp(const char *a, const char *b)
 {
-    return hy_ncasecmp(a, b, SIZE_MAX);
+    return ba_ncasecmp(a, b, SIZE_MAX);
 }
 
 int ass_library_version(void)
@@ -115,7 +115,7 @@ void ass_add_font(ASS_Library *lib, const char *name, const char *data, int size
             return;
         lib->fonts = grown;
     }
-    struct hy_font_blob font = {strdup(name), malloc(size), size};
+    struct ba_font_blob font = {strdup(name), malloc(size), size};
     if (!font.name || !font.data) {
         free(font.name);
         free(font.data);

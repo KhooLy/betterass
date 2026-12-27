@@ -7,7 +7,7 @@
 
 static bool in_range(int64_t v)
 {
-    return v >= -HY_COORD_MAX && v <= HY_COORD_MAX;
+    return v >= -BA_COORD_MAX && v <= BA_COORD_MAX;
 }
 
 static bool grow(void *arr, int *cap, int need, size_t size)
@@ -24,7 +24,7 @@ static bool grow(void *arr, int *cap, int need, size_t size)
     return true;
 }
 
-bool hy_outline_point(struct hy_outline *o, struct hy_vec p)
+bool ba_outline_point(struct ba_outline *o, struct ba_vec p)
 {
     if (!in_range(p.x) || !in_range(p.y) ||
         !grow(&o->pts, &o->cap_pts, o->n_pts + 1, sizeof(*o->pts)))
@@ -33,7 +33,7 @@ bool hy_outline_point(struct hy_outline *o, struct hy_vec p)
     return true;
 }
 
-bool hy_outline_seg(struct hy_outline *o, uint8_t seg)
+bool ba_outline_seg(struct ba_outline *o, uint8_t seg)
 {
     if (!grow(&o->segs, &o->cap_segs, o->n_segs + 1, 1))
         return false;
@@ -41,30 +41,30 @@ bool hy_outline_seg(struct hy_outline *o, uint8_t seg)
     return true;
 }
 
-bool hy_outline_rect(struct hy_outline *o, int x0, int y0, int x1, int y1)
+bool ba_outline_rect(struct ba_outline *o, int x0, int y0, int x1, int y1)
 {
-    return hy_outline_point(o, (struct hy_vec) {x0, y0}) &&
-           hy_outline_point(o, (struct hy_vec) {x1, y0}) &&
-           hy_outline_point(o, (struct hy_vec) {x1, y1}) &&
-           hy_outline_point(o, (struct hy_vec) {x0, y1}) &&
-           hy_outline_seg(o, SEG_LINE) && hy_outline_seg(o, SEG_LINE) &&
-           hy_outline_seg(o, SEG_LINE) && hy_outline_seg(o, SEG_LINE | SEG_END);
+    return ba_outline_point(o, (struct ba_vec) {x0, y0}) &&
+           ba_outline_point(o, (struct ba_vec) {x1, y0}) &&
+           ba_outline_point(o, (struct ba_vec) {x1, y1}) &&
+           ba_outline_point(o, (struct ba_vec) {x0, y1}) &&
+           ba_outline_seg(o, SEG_LINE) && ba_outline_seg(o, SEG_LINE) &&
+           ba_outline_seg(o, SEG_LINE) && ba_outline_seg(o, SEG_LINE | SEG_END);
 }
 
-void hy_outline_free(struct hy_outline *o)
+void ba_outline_free(struct ba_outline *o)
 {
     free(o->pts);
     free(o->segs);
-    *o = (struct hy_outline) {0};
+    *o = (struct ba_outline) {0};
 }
 
-struct hy_rect hy_outline_cbox(const struct hy_outline *o)
+struct ba_rect ba_outline_cbox(const struct ba_outline *o)
 {
     if (!o->n_pts)
-        return (struct hy_rect) {0};
-    struct hy_rect r = {o->pts[0].x, o->pts[0].y, o->pts[0].x, o->pts[0].y};
+        return (struct ba_rect) {0};
+    struct ba_rect r = {o->pts[0].x, o->pts[0].y, o->pts[0].x, o->pts[0].y};
     for (int i = 1; i < o->n_pts; i++) {
-        struct hy_vec p = o->pts[i];
+        struct ba_vec p = o->pts[i];
         r.x0 = p.x < r.x0 ? p.x : r.x0;
         r.y0 = p.y < r.y0 ? p.y : r.y0;
         r.x1 = p.x > r.x1 ? p.x : r.x1;
@@ -73,19 +73,19 @@ struct hy_rect hy_outline_cbox(const struct hy_outline *o)
     return r;
 }
 
-bool hy_outline_rotate90(struct hy_outline *o, int32_t dx, int32_t dy)
+bool ba_outline_rotate90(struct ba_outline *o, int32_t dx, int32_t dy)
 {
     for (int i = 0; i < o->n_pts; i++) {
         int64_t x = (int64_t) dx + o->pts[i].y;
         int64_t y = (int64_t) dy - o->pts[i].x;
         if (!in_range(x) || !in_range(y))
             return false;
-        o->pts[i] = (struct hy_vec) {x, y};
+        o->pts[i] = (struct ba_vec) {x, y};
     }
     return true;
 }
 
-static bool contour_from_ft(struct hy_outline *o, const FT_Vector *p,
+static bool contour_from_ft(struct ba_outline *o, const FT_Vector *p,
                             const uint8_t *tags, int n)
 {
     int first = FT_CURVE_TAG(tags[0]);
@@ -99,7 +99,7 @@ static bool contour_from_ft(struct hy_outline *o, const FT_Vector *p,
 
     int count = n;
     if (first == FT_CURVE_TAG_CONIC) {
-        struct hy_vec start = {p[n - 1].x, -p[n - 1].y};
+        struct ba_vec start = {p[n - 1].x, -p[n - 1].y};
         if (last == FT_CURVE_TAG_CUBIC)
             return false;
         if (last == FT_CURVE_TAG_CONIC) {
@@ -108,20 +108,20 @@ static bool contour_from_ft(struct hy_outline *o, const FT_Vector *p,
         } else {
             count--;
         }
-        if (!hy_outline_point(o, start))
+        if (!ba_outline_point(o, start))
             return false;
     }
 
     int pending = first == FT_CURVE_TAG_CONIC ? SEG_QUAD : SEG_LINE;
     int off_curve = 0;
-    struct hy_vec prev = {p[0].x, -p[0].y};
-    if (!hy_outline_point(o, prev))
+    struct ba_vec prev = {p[0].x, -p[0].y};
+    if (!ba_outline_point(o, prev))
         return false;
     for (int i = 1; i < count; i++) {
-        struct hy_vec cur = {p[i].x, -p[i].y};
+        struct ba_vec cur = {p[i].x, -p[i].y};
         switch (FT_CURVE_TAG(tags[i])) {
         case FT_CURVE_TAG_ON:
-            if (off_curve == 1 || !hy_outline_seg(o, pending))
+            if (off_curve == 1 || !ba_outline_seg(o, pending))
                 return false;
             pending = SEG_LINE;
             off_curve = 0;
@@ -130,8 +130,8 @@ static bool contour_from_ft(struct hy_outline *o, const FT_Vector *p,
             if (off_curve)
                 return false;
             if (pending == SEG_QUAD) {
-                struct hy_vec mid = {(prev.x + cur.x) >> 1, (prev.y + cur.y) >> 1};
-                if (!hy_outline_seg(o, SEG_QUAD) || !hy_outline_point(o, mid))
+                struct ba_vec mid = {(prev.x + cur.x) >> 1, (prev.y + cur.y) >> 1};
+                if (!ba_outline_seg(o, SEG_QUAD) || !ba_outline_point(o, mid))
                     return false;
             }
             pending = SEG_QUAD;
@@ -142,14 +142,14 @@ static bool contour_from_ft(struct hy_outline *o, const FT_Vector *p,
             pending = SEG_CUBIC;
             off_curve++;
         }
-        if (!hy_outline_point(o, cur))
+        if (!ba_outline_point(o, cur))
             return false;
         prev = cur;
     }
-    return off_curve != 1 && hy_outline_seg(o, pending | SEG_END);
+    return off_curve != 1 && ba_outline_seg(o, pending | SEG_END);
 }
 
-bool hy_outline_from_ft(struct hy_outline *o, const FT_Outline *src)
+bool ba_outline_from_ft(struct ba_outline *o, const FT_Outline *src)
 {
     int first = 0;
     for (int i = 0; i < src->n_contours; i++) {
@@ -168,7 +168,7 @@ bool hy_outline_from_ft(struct hy_outline *o, const FT_Outline *src)
 enum node_type { NODE_MOVE, NODE_MOVE_NC, NODE_LINE, NODE_BEZIER, NODE_SPLINE, NODE_EXTEND };
 
 struct node {
-    struct hy_vec p;
+    struct ba_vec p;
     uint8_t type;
 };
 
@@ -177,7 +177,7 @@ struct nodes {
     int n, cap;
 };
 
-static bool push_node(struct nodes *l, enum node_type type, struct hy_vec p)
+static bool push_node(struct nodes *l, enum node_type type, struct ba_vec p)
 {
     if (!grow(&l->v, &l->cap, l->n + 1, sizeof(*l->v)))
         return false;
@@ -191,24 +191,24 @@ static int32_t to_d6(double v)
     return r > INT32_MAX || r < INT32_MIN || isnan(r) ? INT32_MIN : r;
 }
 
-static bool read_point(const char **p, struct hy_vec *out)
+static bool read_point(const char **p, struct ba_vec *out)
 {
     const char *next;
-    double x = hy_strtod(*p, &next);
+    double x = ba_strtod(*p, &next);
     if (next == *p)
         return false;
     *p = next;
-    double y = hy_strtod(*p, &next);
+    double y = ba_strtod(*p, &next);
     if (next == *p)
         return false;
     *p = next;
-    *out = (struct hy_vec) {to_d6(x), to_d6(y)};
+    *out = (struct ba_vec) {to_d6(x), to_d6(y)};
     return true;
 }
 
 static bool read_points(struct nodes *l, const char **p, enum node_type type, int batch)
 {
-    struct hy_vec buf[3];
+    struct ba_vec buf[3];
     int have = 0;
     while (read_point(p, &buf[have])) {
         if (++have < batch)
@@ -233,7 +233,7 @@ static bool read_drawing(struct nodes *l, const char *p, const char *end)
         case 'n':
             m_seen |= cmd == 'm';
             if (!l->n) {
-                struct hy_vec pt;
+                struct ba_vec pt;
                 if (!read_point(&p, &pt))
                     break;
                 if (!m_seen)
@@ -253,7 +253,7 @@ static bool read_drawing(struct nodes *l, const char *p, const char *end)
         case 's': {
             if (!l->n)
                 break;
-            struct hy_vec v[3];
+            struct ba_vec v[3];
             spline = -1;
             if (!read_point(&p, &v[0]) || !read_point(&p, &v[1]) ||
                 !read_point(&p, &v[2]))
@@ -278,12 +278,12 @@ static bool read_drawing(struct nodes *l, const char *p, const char *end)
     return ok;
 }
 
-static bool add_curve(struct hy_outline *o, const struct node *n, bool spline,
+static bool add_curve(struct ba_outline *o, const struct node *n, bool spline,
                       bool started)
 {
-    struct hy_vec p[4] = {n[0].p, n[1].p, n[2].p, n[3].p};
+    struct ba_vec p[4] = {n[0].p, n[1].p, n[2].p, n[3].p};
     if (spline) {
-        struct hy_vec d[3];
+        struct ba_vec d[3];
         for (int i = 0; i < 3; i++) {
             d[i].x = ((int64_t) p[i + 1].x - p[i].x) / 3;
             d[i].y = ((int64_t) p[i + 1].y - p[i].y) / 3;
@@ -297,23 +297,23 @@ static bool add_curve(struct hy_outline *o, const struct node *n, bool spline,
         p[2].x -= d[1].x;
         p[2].y -= d[1].y;
     }
-    return (started || hy_outline_point(o, p[0])) &&
-           hy_outline_point(o, p[1]) && hy_outline_point(o, p[2]) &&
-           hy_outline_point(o, p[3]) && hy_outline_seg(o, SEG_CUBIC);
+    return (started || ba_outline_point(o, p[0])) &&
+           ba_outline_point(o, p[1]) && ba_outline_point(o, p[2]) &&
+           ba_outline_point(o, p[3]) && ba_outline_seg(o, SEG_CUBIC);
 }
 
-bool hy_outline_from_drawing(struct hy_outline *o, struct hy_rect *box,
+bool ba_outline_from_drawing(struct ba_outline *o, struct ba_rect *box,
                              const char *text, size_t len)
 {
     struct nodes l = {0};
     if (!read_drawing(&l, text, text + len))
         l.n = 0;
 
-    *box = (struct hy_rect) {0};
+    *box = (struct ba_rect) {0};
     if (l.n)
-        *box = (struct hy_rect) {INT_MAX, INT_MAX, INT_MIN, INT_MIN};
+        *box = (struct ba_rect) {INT_MAX, INT_MAX, INT_MIN, INT_MIN};
     for (int i = 0; i < l.n; i++) {
-        struct hy_vec p = l.v[i].p;
+        struct ba_vec p = l.v[i].p;
         box->x0 = p.x < box->x0 ? p.x : box->x0;
         box->y0 = p.y < box->y0 ? p.y : box->y0;
         box->x1 = p.x > box->x1 ? p.x : box->x1;
@@ -321,12 +321,12 @@ bool hy_outline_from_drawing(struct hy_outline *o, struct hy_rect *box,
     }
 
     bool started = false, ok = true;
-    struct hy_vec pen = {0, 0};
+    struct ba_vec pen = {0, 0};
     for (int i = 0; i < l.n && ok; i++) {
         switch (l.v[i].type) {
         case NODE_MOVE:
             if (started)
-                ok = hy_outline_seg(o, SEG_LINE | SEG_END);
+                ok = ba_outline_seg(o, SEG_LINE | SEG_END);
             started = false;
             pen = l.v[i].p;
             break;
@@ -334,8 +334,8 @@ bool hy_outline_from_drawing(struct hy_outline *o, struct hy_rect *box,
             pen = l.v[i].p;
             break;
         case NODE_LINE:
-            ok = (started || hy_outline_point(o, pen)) &&
-                 hy_outline_point(o, l.v[i].p) && hy_outline_seg(o, SEG_LINE);
+            ok = (started || ba_outline_point(o, pen)) &&
+                 ba_outline_point(o, l.v[i].p) && ba_outline_seg(o, SEG_LINE);
             started = true;
             break;
         case NODE_BEZIER:
@@ -351,22 +351,22 @@ bool hy_outline_from_drawing(struct hy_outline *o, struct hy_rect *box,
         }
     }
     if (ok && started)
-        ok = hy_outline_seg(o, SEG_LINE | SEG_END);
+        ok = ba_outline_seg(o, SEG_LINE | SEG_END);
     free(l.v);
     if (!ok)
-        hy_outline_free(o);
+        ba_outline_free(o);
     return ok;
 }
 
-bool hy_line_add(struct hy_lines *l, double x0, double y0, double x1, double y1)
+bool ba_line_add(struct ba_lines *l, double x0, double y0, double x1, double y1)
 {
     if (!grow(&l->v, &l->cap, l->n + 1, sizeof(*l->v)))
         return false;
-    l->v[l->n++] = (struct hy_line) {x0, y0, x1, y1};
+    l->v[l->n++] = (struct ba_line) {x0, y0, x1, y1};
     return true;
 }
 
-typedef bool (*emit_fn)(void *ctx, struct hy_dvec p);
+typedef bool (*emit_fn)(void *ctx, struct ba_dvec p);
 
 static int steps_for(double deviation, double tol)
 {
@@ -374,18 +374,18 @@ static int steps_for(double deviation, double tol)
     return n < 1 || isnan(n) ? 1 : n > 256 ? 256 : n;
 }
 
-static bool walk_segment(const struct hy_dvec *p, int kind, double tol,
+static bool walk_segment(const struct ba_dvec *p, int kind, double tol,
                          emit_fn emit, void *ctx)
 {
     if (kind == SEG_LINE)
         return emit(ctx, p[1]);
 
-    struct hy_dvec a = {p[0].x - 2 * p[1].x + p[2].x, p[0].y - 2 * p[1].y + p[2].y};
+    struct ba_dvec a = {p[0].x - 2 * p[1].x + p[2].x, p[0].y - 2 * p[1].y + p[2].y};
     if (kind == SEG_QUAD) {
         int n = steps_for(hypot(a.x, a.y) / 4, tol);
         for (int i = 1; i < n; i++) {
             double t = (double) i / n, s = 1 - t;
-            struct hy_dvec q = {
+            struct ba_dvec q = {
                 s * s * p[0].x + 2 * s * t * p[1].x + t * t * p[2].x,
                 s * s * p[0].y + 2 * s * t * p[1].y + t * t * p[2].y,
             };
@@ -395,12 +395,12 @@ static bool walk_segment(const struct hy_dvec *p, int kind, double tol,
         return emit(ctx, p[2]);
     }
 
-    struct hy_dvec b = {p[1].x - 2 * p[2].x + p[3].x, p[1].y - 2 * p[2].y + p[3].y};
+    struct ba_dvec b = {p[1].x - 2 * p[2].x + p[3].x, p[1].y - 2 * p[2].y + p[3].y};
     int n = steps_for(fmax(hypot(a.x, a.y), hypot(b.x, b.y)) * 0.75, tol);
     for (int i = 1; i < n; i++) {
         double t = (double) i / n, s = 1 - t;
         double w0 = s * s * s, w1 = 3 * s * s * t, w2 = 3 * s * t * t, w3 = t * t * t;
-        struct hy_dvec q = {
+        struct ba_dvec q = {
             w0 * p[0].x + w1 * p[1].x + w2 * p[2].x + w3 * p[3].x,
             w0 * p[0].y + w1 * p[1].y + w2 * p[2].y + w3 * p[3].y,
         };
@@ -411,33 +411,33 @@ static bool walk_segment(const struct hy_dvec *p, int kind, double tol,
 }
 
 struct line_sink {
-    struct hy_lines *lines;
-    struct hy_dvec last;
+    struct ba_lines *lines;
+    struct ba_dvec last;
 };
 
-static bool emit_line(void *ctx, struct hy_dvec p)
+static bool emit_line(void *ctx, struct ba_dvec p)
 {
     struct line_sink *s = ctx;
-    bool ok = hy_line_add(s->lines, s->last.x, s->last.y, p.x, p.y);
+    bool ok = ba_line_add(s->lines, s->last.x, s->last.y, p.x, p.y);
     s->last = p;
     return ok;
 }
 
-static bool project(struct hy_vec p, double m[3][3], struct hy_dvec *out)
+static bool project(struct ba_vec p, double m[3][3], struct ba_dvec *out)
 {
     double z = m[2][0] * p.x + m[2][1] * p.y + m[2][2];
     double w = 1 / (z > 0.1 ? z : 0.1);
     out->x = (m[0][0] * p.x + m[0][1] * p.y + m[0][2]) * w;
     out->y = (m[1][0] * p.x + m[1][1] * p.y + m[1][2]) * w;
-    return fabs(out->x) < HY_COORD_MAX && fabs(out->y) < HY_COORD_MAX;
+    return fabs(out->x) < BA_COORD_MAX && fabs(out->y) < BA_COORD_MAX;
 }
 
-bool hy_flatten(struct hy_lines *l, const struct hy_outline *o,
+bool ba_flatten(struct ba_lines *l, const struct ba_outline *o,
                 double m[3][3], double tol)
 {
     int first = 0, at = 0;
     struct line_sink sink = {.lines = l};
-    struct hy_dvec start = {0}, p[4];
+    struct ba_dvec start = {0}, p[4];
     for (int i = 0; i < o->n_segs; i++) {
         int kind = o->segs[i] & SEG_COUNT;
         if (at == first) {
@@ -463,17 +463,17 @@ bool hy_flatten(struct hy_lines *l, const struct hy_outline *o,
 }
 
 struct poly {
-    struct hy_dvec *v;
+    struct ba_dvec *v;
     int n, cap;
     double min_len;
     bool oom;
 };
 
-static bool emit_poly(void *ctx, struct hy_dvec p)
+static bool emit_poly(void *ctx, struct ba_dvec p)
 {
     struct poly *poly = ctx;
     if (poly->n) {
-        struct hy_dvec q = poly->v[poly->n - 1];
+        struct ba_dvec q = poly->v[poly->n - 1];
         if (hypot(p.x - q.x, p.y - q.y) < poly->min_len)
             return true;
     }
@@ -484,32 +484,32 @@ static bool emit_poly(void *ctx, struct hy_dvec p)
 }
 
 struct stroker {
-    struct hy_outline *out;
+    struct ba_outline *out;
     double bx, by;
     double arc_step;
     int first;
 };
 
-static bool offset_point(struct stroker *s, struct hy_dvec p, double nx, double ny)
+static bool offset_point(struct stroker *s, struct ba_dvec p, double nx, double ny)
 {
     double x = rint((p.x + nx) * s->bx), y = rint((p.y + ny) * s->by);
-    if (!(fabs(x) <= HY_COORD_MAX && fabs(y) <= HY_COORD_MAX))
+    if (!(fabs(x) <= BA_COORD_MAX && fabs(y) <= BA_COORD_MAX))
         return false;
-    return hy_outline_point(s->out, (struct hy_vec) {x, y});
+    return ba_outline_point(s->out, (struct ba_vec) {x, y});
 }
 
 static bool close_poly(struct stroker *s)
 {
     int n = s->out->n_pts - s->first;
     for (int i = 0; i < n; i++) {
-        if (!hy_outline_seg(s->out, i == n - 1 ? SEG_LINE | SEG_END : SEG_LINE))
+        if (!ba_outline_seg(s->out, i == n - 1 ? SEG_LINE | SEG_END : SEG_LINE))
             return false;
     }
     s->first = s->out->n_pts;
     return true;
 }
 
-static bool arc(struct stroker *s, struct hy_dvec p, struct hy_dvec n, double angle)
+static bool arc(struct stroker *s, struct ba_dvec p, struct ba_dvec n, double angle)
 {
     int steps = ceil(fabs(angle) / s->arc_step);
     for (int i = 0; i <= steps; i++) {
@@ -521,8 +521,8 @@ static bool arc(struct stroker *s, struct hy_dvec p, struct hy_dvec n, double an
     return true;
 }
 
-static bool join(struct stroker *s, struct hy_dvec p, struct hy_dvec n0,
-                 struct hy_dvec n1, double room, bool left)
+static bool join(struct stroker *s, struct ba_dvec p, struct ba_dvec n0,
+                 struct ba_dvec n1, double room, bool left)
 {
     double c = n0.x * n1.x + n0.y * n1.y;
     double d = n0.x * n1.y - n0.y * n1.x;
@@ -542,22 +542,22 @@ static bool stroke_side(struct stroker *s, const struct poly *poly, bool left)
     double sign = left ? -1 : 1;
     int n = poly->n;
     for (int i = 0; i < n; i++) {
-        struct hy_dvec a = poly->v[(i + n - 1) % n], b = poly->v[i];
-        struct hy_dvec c = poly->v[(i + 1) % n];
+        struct ba_dvec a = poly->v[(i + n - 1) % n], b = poly->v[i];
+        struct ba_dvec c = poly->v[(i + 1) % n];
         double l0 = hypot(b.x - a.x, b.y - a.y), l1 = hypot(c.x - b.x, c.y - b.y);
-        struct hy_dvec n0 = {sign * (b.y - a.y) / l0, sign * (a.x - b.x) / l0};
-        struct hy_dvec n1 = {sign * (c.y - b.y) / l1, sign * (b.x - c.x) / l1};
+        struct ba_dvec n0 = {sign * (b.y - a.y) / l0, sign * (a.x - b.x) / l0};
+        struct ba_dvec n1 = {sign * (c.y - b.y) / l1, sign * (b.x - c.x) / l1};
         if (!join(s, b, n0, n1, fmin(l0, l1) / 2, left))
             return false;
     }
     return close_poly(s);
 }
 
-static bool stroke_contour(struct hy_outline out[2], struct poly *poly,
+static bool stroke_contour(struct ba_outline out[2], struct poly *poly,
                            double bx, double by, double arc_step)
 {
     while (poly->n > 1) {
-        struct hy_dvec a = poly->v[0], b = poly->v[poly->n - 1];
+        struct ba_dvec a = poly->v[0], b = poly->v[poly->n - 1];
         if (hypot(a.x - b.x, a.y - b.y) >= poly->min_len)
             break;
         poly->n--;
@@ -567,7 +567,7 @@ static bool stroke_contour(struct hy_outline out[2], struct poly *poly,
 
     struct stroker s = {&out[0], bx, by, arc_step, out[0].n_pts};
     if (poly->n == 1) {
-        if (!arc(&s, poly->v[0], (struct hy_dvec) {1, 0}, 2 * M_PI))
+        if (!arc(&s, poly->v[0], (struct ba_dvec) {1, 0}, 2 * M_PI))
             return false;
         s.out->n_pts--;
         return close_poly(&s);
@@ -579,7 +579,7 @@ static bool stroke_contour(struct hy_outline out[2], struct poly *poly,
     return stroke_side(&s, poly, true);
 }
 
-bool hy_stroke(struct hy_outline out[2], const struct hy_outline *src,
+bool ba_stroke(struct ba_outline out[2], const struct ba_outline *src,
                double sx, double sy, double bx, double by, double tol)
 {
     bx = fmax(bx, tol);
@@ -589,12 +589,12 @@ bool hy_stroke(struct hy_outline out[2], const struct hy_outline *src,
     struct poly poly = {.min_len = rel};
     int at = 0;
     bool fresh = true, ok = true;
-    struct hy_dvec start = {0}, p[4];
+    struct ba_dvec start = {0}, p[4];
     for (int i = 0; i < src->n_segs && ok; i++) {
         int kind = src->segs[i] & SEG_COUNT;
         bool end = src->segs[i] & SEG_END;
         if (fresh) {
-            start = (struct hy_dvec) {src->pts[at].x * sx / bx, src->pts[at].y * sy / by};
+            start = (struct ba_dvec) {src->pts[at].x * sx / bx, src->pts[at].y * sy / by};
             p[0] = start;
             ok = emit_poly(&poly, start);
             fresh = false;
@@ -603,7 +603,7 @@ bool hy_stroke(struct hy_outline out[2], const struct hy_outline *src,
             if (end && k == kind)
                 p[k] = start;
             else
-                p[k] = (struct hy_dvec) {src->pts[at + k].x * sx / bx,
+                p[k] = (struct ba_dvec) {src->pts[at + k].x * sx / bx,
                                          src->pts[at + k].y * sy / by};
         }
         ok = ok && walk_segment(p, kind, rel, emit_poly, &poly);
@@ -617,8 +617,8 @@ bool hy_stroke(struct hy_outline out[2], const struct hy_outline *src,
     }
     free(poly.v);
     if (!ok) {
-        hy_outline_free(&out[0]);
-        hy_outline_free(&out[1]);
+        ba_outline_free(&out[0]);
+        ba_outline_free(&out[1]);
     }
     return ok;
 }

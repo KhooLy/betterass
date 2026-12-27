@@ -22,7 +22,7 @@ static double scale10(double v, int exp)
     return v;
 }
 
-double hy_strtod(const char *s, const char **end)
+double ba_strtod(const char *s, const char **end)
 {
     const char *p = s;
     while (*p == ' ' || (*p >= '\t' && *p <= '\r'))
@@ -77,13 +77,13 @@ double hy_strtod(const char *s, const char **end)
     return neg ? -v : v;
 }
 
-int32_t hy_strtoi32(const char *s, int base)
+int32_t ba_strtoi32(const char *s, int base)
 {
     long long v = strtoll(s, NULL, base);
     return v < INT32_MIN ? INT32_MIN : v > INT32_MAX ? INT32_MAX : v;
 }
 
-int32_t hy_dtoi32(double v)
+int32_t ba_dtoi32(double v)
 {
     if (isnan(v) || v <= INT32_MIN || v >= INT32_MAX + 1LL)
         return INT32_MIN;

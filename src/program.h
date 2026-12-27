@@ -3,9 +3,9 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define HY_SOFT_BREAK 0xffffffffu
+#define BA_SOFT_BREAK 0xffffffffu
 
-enum hy_opcode {
+enum ba_opcode {
     OP_XBORD, OP_YBORD, OP_BORD,
     OP_XSHAD, OP_YSHAD, OP_SHAD,
     OP_FAX, OP_FAY,
@@ -23,11 +23,11 @@ enum hy_opcode {
     OP_PBO, OP_P, OP_Q,
 };
 
-struct hy_str {
+struct ba_str {
     uint32_t off, len;
 };
 
-struct hy_op {
+struct ba_op {
     uint8_t code;
     bool has_arg;
     uint8_t sel;
@@ -36,37 +36,37 @@ struct hy_op {
         double d;
         int32_t i;
         uint32_t color;
-        struct hy_str str;
+        struct ba_str str;
         double pt[2];
         struct { double x1, y1, x2, y2; } move;
         int32_t rect[4];
         struct { int32_t a[3], t[4]; bool simple; } fade;
-        struct { struct hy_str text; int32_t scale; } vclip;
+        struct { struct ba_str text; int32_t scale; } vclip;
     };
     int32_t t1, t2;
 };
 
-struct hy_anim {
+struct ba_anim {
     int32_t t1, t2;
     double accel;
 };
 
-struct hy_span {
+struct ba_span {
     uint32_t op, n_ops;
     uint32_t cp, n_cps;
-    struct hy_str drawing;
+    struct ba_str drawing;
 };
 
-struct hy_program {
+struct ba_program {
     char *text;
-    struct hy_op *ops;
-    struct hy_anim *anims;
-    struct hy_span *spans;
+    struct ba_op *ops;
+    struct ba_anim *anims;
+    struct ba_span *spans;
     uint32_t *cps;
     uint32_t n_ops, n_anims, n_spans, n_cps;
     bool hard_overrides;
     bool time_varying;
 };
 
-struct hy_program *hy_compile(const char *text);
-void hy_program_free(struct hy_program *prog);
+struct ba_program *ba_compile(const char *text);
+void ba_program_free(struct ba_program *prog);

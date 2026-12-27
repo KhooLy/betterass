@@ -7,7 +7,7 @@
 #include "ass/ass.h"
 #include "program.h"
 
-struct hy_font_blob {
+struct ba_font_blob {
     char *name;
     char *data;
     int size;
@@ -18,18 +18,18 @@ struct ass_library {
     bool fonts_dir_loaded;
     int extract_fonts;
     char **overrides;
-    struct hy_font_blob *fonts;
+    struct ba_font_blob *fonts;
     int n_fonts;
     void (*msg)(int level, const char *fmt, va_list args, void *data);
     void *msg_data;
 };
 
-enum hy_section {
+enum ba_section {
     SEC_NONE, SEC_INFO, SEC_STYLES, SEC_EVENTS, SEC_FONTS,
 };
 
 struct parser_priv {
-    enum hy_section section;
+    enum ba_section section;
     unsigned headers;
     unsigned features;
 
@@ -53,13 +53,11 @@ struct parser_priv {
 
 struct render_priv {
     int top, height, left, width;
-    int render_id;
-    const char *source;
-    struct hy_program *prog;
+    unsigned round;
 };
 
-void hy_msg(ASS_Library *lib, int level, const char *fmt, ...);
-int hy_casecmp(const char *a, const char *b);
-int hy_ncasecmp(const char *a, const char *b, size_t n);
-int hy_numpad_align(int v);
-void hy_track_defaults(ASS_Track *track);
+void ba_msg(ASS_Library *lib, int level, const char *fmt, ...);
+int ba_casecmp(const char *a, const char *b);
+int ba_ncasecmp(const char *a, const char *b, size_t n);
+int ba_numpad_align(int v);
+void ba_track_defaults(ASS_Track *track);

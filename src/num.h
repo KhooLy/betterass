@@ -3,11 +3,11 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-double hy_strtod(const char *s, const char **end);
-int32_t hy_strtoi32(const char *s, int base);
-int32_t hy_dtoi32(double v);
+double ba_strtod(const char *s, const char **end);
+int32_t ba_strtoi32(const char *s, int base);
+int32_t ba_dtoi32(double v);
 
-static inline const char *hy_skip_ws(const char *s)
+static inline const char *ba_skip_ws(const char *s)
 {
     while (*s == ' ' || *s == '\t')
         s++;

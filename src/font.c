@@ -10,11 +10,11 @@
 #include FT_TRUETYPE_TABLES_H
 #include FT_TYPE1_TABLES_H
 
-#ifdef HY_FONTCONFIG
+#ifdef BA_FONTCONFIG
 #include <fontconfig/fontconfig.h>
 #include <fontconfig/fcfreetype.h>
 #endif
-#ifdef HY_ICONV
+#ifdef BA_ICONV
 #include <iconv.h>
 #endif
 
@@ -34,25 +34,25 @@ struct entry {
     bool bold, italic, postscript;
     char *path;
     int index;
-    const struct hy_font_blob *blob;
+    const struct ba_font_blob *blob;
     FT_Face probe;
     int uid;
-#ifdef HY_FONTCONFIG
+#ifdef BA_FONTCONFIG
     FcPattern *pattern;
 #endif
 };
 
-struct hy_fonts {
+struct ba_fonts {
     ASS_Library *lib;
     FT_Library ft;
     char *default_family, *default_path;
     struct entry *entries;
     int n_entries, cap_entries;
     int n_blobs;
-    struct hy_font **fonts;
+    struct ba_font **fonts;
     int n_fonts;
     hb_font_funcs_t *funcs;
-#ifdef HY_FONTCONFIG
+#ifdef BA_FONTCONFIG
     FcConfig *fc;
     FcFontSet *fallbacks;
     FcCharSet *fallback_chars;
@@ -81,13 +81,13 @@ static void names_free(struct names *l)
 static bool names_have(const struct names *l, const char *name)
 {
     for (int i = 0; i < l->n; i++) {
-        if (!hy_casecmp(l->v[i], name))
+        if (!ba_casecmp(l->v[i], name))
             return true;
     }
     return false;
 }
 
-static struct entry *new_entry(struct hy_fonts *f)
+static struct entry *new_entry(struct ba_fonts *f)
 {
     if (f->n_entries == f->cap_entries) {
         int cap = f->cap_entries * 2 + 64;
@@ -183,7 +183,7 @@ static uint32_t to_symbol(FT_Face face, uint32_t cp)
 
 static uint32_t to_codepage(int encoding, uint32_t cp)
 {
-#ifdef HY_ICONV
+#ifdef BA_ICONV
     const char *name = NULL;
     switch (encoding) {
     case TT_MS_ID_SJIS:    name = "CP932"; break;
@@ -298,20 +298,20 @@ static void free_entry(struct entry *e)
     free(e->path);
     if (e->probe)
         FT_Done_Face(e->probe);
-#ifdef HY_FONTCONFIG
+#ifdef BA_FONTCONFIG
     if (e->pattern)
         FcPatternDestroy(e->pattern);
 #endif
 }
 
-static void add_blob(struct hy_fonts *f, int idx)
+static void add_blob(struct ba_fonts *f, int idx)
 {
-    const struct hy_font_blob *blob = &f->lib->fonts[idx];
+    const struct ba_font_blob *blob = &f->lib->fonts[idx];
     int n_faces = 1;
     for (int i = 0; i < n_faces; i++) {
         FT_Face face;
         if (FT_New_Memory_Face(f->ft, (uint8_t *) blob->data, blob->size, i, &face)) {
-            hy_msg(f->lib, 2, "Error opening memory font '%s'", blob->name);
+            ba_msg(f->lib, 2, "Error opening memory font '%s'", blob->name);
             continue;
         }
         n_faces = face->num_faces;
@@ -331,7 +331,7 @@ static void add_blob(struct hy_fonts *f, int idx)
     }
 }
 
-void hy_fonts_update(struct hy_fonts *f)
+void ba_fonts_update(struct ba_fonts *f)
 {
     for (; f->n_blobs < f->lib->n_fonts; f->n_blobs++)
         add_blob(f, f->n_blobs);
@@ -363,7 +363,7 @@ static void load_dir(ASS_Library *lib)
     closedir(dir);
 }
 
-#ifdef HY_FONTCONFIG
+#ifdef BA_FONTCONFIG
 static void fc_names(FcPattern *pat, const char *key, struct names *out)
 {
     FcChar8 *s;
@@ -371,7 +371,7 @@ static void fc_names(FcPattern *pat, const char *key, struct names *out)
         names_add(out, (char *) s);
 }
 
-static void fc_defaults(struct hy_fonts *f, FcPattern *pat)
+static void fc_defaults(struct ba_fonts *f, FcPattern *pat)
 {
 #if FC_VERSION >= 21700
     FcConfigSetDefaultSubstitute(f->fc, pat);
@@ -391,7 +391,7 @@ static bool fc_postscript(FcPattern *pat)
            !strcmp(fmt, "CID Type 1") || !strcmp(fmt, "CFF");
 }
 
-static void fc_scan(struct hy_fonts *f, const char *config)
+static void fc_scan(struct ba_fonts *f, const char *config)
 {
     f->fc = FcConfigCreate();
     if (!f->fc || !FcConfigParseAndLoad(f->fc, (FcChar8 *) config, FcTrue)) {
@@ -404,7 +404,7 @@ static void fc_scan(struct hy_fonts *f, const char *config)
         f->fc = NULL;
     }
     if (!f->fc) {
-        hy_msg(f->lib, 1, "No valid fontconfig configuration found");
+        ba_msg(f->lib, 1, "No valid fontconfig configuration found");
         return;
     }
 
@@ -448,9 +448,9 @@ static void fc_scan(struct hy_fonts *f, const char *config)
         FcFontSetDestroy(set);
 }
 
-static void fc_substitutes(struct hy_fonts *f, const char *name, struct names *out)
+static void fc_substitutes(struct ba_fonts *f, const char *name, struct names *out)
 {
-    static const char mark[] = "__hayai_end";
+    static const char mark[] = "__betterass_end";
     FcPattern *pat = FcPatternCreate();
     FcPatternAddString(pat, FC_FAMILY, (FcChar8 *) name);
     FcPatternAddString(pat, FC_FAMILY, (FcChar8 *) mark);
@@ -466,7 +466,7 @@ static void fc_substitutes(struct hy_fonts *f, const char *name, struct names *o
     FcPatternDestroy(pat);
 }
 
-static void fc_load_fallbacks(struct hy_fonts *f)
+static void fc_load_fallbacks(struct ba_fonts *f)
 {
     if (f->fallbacks)
         return;
@@ -483,7 +483,7 @@ static void fc_load_fallbacks(struct hy_fonts *f)
     FcPatternDestroy(pat);
 }
 
-static const char *fc_fallback(struct hy_fonts *f, uint32_t cp)
+static const char *fc_fallback(struct ba_fonts *f, uint32_t cp)
 {
     fc_load_fallbacks(f);
     if (cp && (!f->fallback_chars || !FcCharSetHasChar(f->fallback_chars, cp)))
@@ -507,7 +507,7 @@ static bool entry_covers(const struct entry *e, uint32_t cp)
 {
     if (!cp)
         return true;
-#ifdef HY_FONTCONFIG
+#ifdef BA_FONTCONFIG
     if (e->pattern) {
         FcCharSet *chars;
         return FcPatternGetCharSet(e->pattern, FC_CHARSET, 0, &chars) == FcResultMatch &&
@@ -520,7 +520,7 @@ static bool entry_covers(const struct entry *e, uint32_t cp)
 static bool full_name_match(const struct entry *e, const char *name)
 {
     bool full = names_have(&e->fullnames, name);
-    bool ps = e->psname && !hy_casecmp(e->psname, name);
+    bool ps = e->psname && !ba_casecmp(e->psname, name);
     return full == ps ? full : e->postscript ? ps : full;
 }
 
@@ -533,7 +533,7 @@ static unsigned style_distance(const struct entry *e, unsigned bold, unsigned it
     return score + 73 * abs(weight - (int) bold) / 256;
 }
 
-static struct entry *match_name(struct hy_fonts *f, const char *name,
+static struct entry *match_name(struct ba_fonts *f, const char *name,
                                 unsigned bold, unsigned italic, uint32_t cp)
 {
     struct entry *best = NULL;
@@ -555,11 +555,11 @@ static struct entry *match_name(struct hy_fonts *f, const char *name,
     return best;
 }
 
-static struct entry *match_family(struct hy_fonts *f, const char *family,
+static struct entry *match_family(struct ba_fonts *f, const char *family,
                                   unsigned bold, unsigned italic, uint32_t cp)
 {
     struct names subs = {0};
-#ifdef HY_FONTCONFIG
+#ifdef BA_FONTCONFIG
     if (f->fc)
         fc_substitutes(f, family, &subs);
 #endif
@@ -572,14 +572,14 @@ static struct entry *match_family(struct hy_fonts *f, const char *family,
     return e;
 }
 
-static struct entry *select_entry(struct hy_fonts *f, const struct hy_font *font, uint32_t cp)
+static struct entry *select_entry(struct ba_fonts *f, const struct ba_font *font, uint32_t cp)
 {
     struct entry *e = NULL;
     if (*font->family)
         e = match_family(f, font->family, font->bold, font->italic, cp);
     if (!e && f->default_family)
         e = match_family(f, f->default_family, font->bold, font->italic, cp);
-#ifdef HY_FONTCONFIG
+#ifdef BA_FONTCONFIG
     if (!e && f->fc) {
         const char *family = fc_fallback(f, cp);
         if (family)
@@ -623,13 +623,13 @@ static hb_blob_t *load_table(hb_face_t *hb, hb_tag_t tag, void *data)
     return hb_blob_create(buf, len, HB_MEMORY_MODE_WRITABLE, buf, free);
 }
 
-static int add_face(struct hy_fonts *f, struct hy_font *font, uint32_t cp)
+static int add_face(struct ba_fonts *f, struct ba_font *font, uint32_t cp)
 {
-    if (font->n_faces == HY_MAX_FACES)
+    if (font->n_faces == BA_MAX_FACES)
         return -1;
     const struct entry *e = select_entry(f, font, cp);
     if (!e && !f->default_path) {
-        hy_msg(f->lib, 2, "No font found for '%s' with glyph 0x%X", font->family, cp);
+        ba_msg(f->lib, 2, "No font found for '%s' with glyph 0x%X", font->family, cp);
         return -1;
     }
     int uid = e ? e->uid : 0;
@@ -642,7 +642,7 @@ static int add_face(struct hy_fonts *f, struct hy_font *font, uint32_t cp)
     int err = e && e->blob ?
         FT_New_Memory_Face(f->ft, (uint8_t *) e->blob->data, e->blob->size, e->index, &ft) :
         FT_New_Face(f->ft, e ? e->path : f->default_path, e ? e->index : 0, &ft);
-    struct hy_face *face = err ? NULL : calloc(1, sizeof(*face));
+    struct ba_face *face = err ? NULL : calloc(1, sizeof(*face));
     if (!face) {
         if (!err)
             FT_Done_Face(ft);
@@ -665,24 +665,24 @@ static int add_face(struct hy_fonts *f, struct hy_font *font, uint32_t cp)
     return font->n_faces++;
 }
 
-struct hy_font *hy_font_get(struct hy_fonts *f, const char *family, size_t len,
+struct ba_font *ba_font_get(struct ba_fonts *f, const char *family, size_t len,
                             unsigned bold, unsigned italic)
 {
     bool vertical = len && *family == '@';
     family += vertical;
     len -= vertical;
     for (int i = 0; i < f->n_fonts; i++) {
-        struct hy_font *font = f->fonts[i];
+        struct ba_font *font = f->fonts[i];
         if (font->bold == bold && font->italic == italic && font->vertical == vertical &&
             !strncmp(font->family, family, len) && !font->family[len])
             return font->n_faces ? font : NULL;
     }
 
-    struct hy_font **grown = realloc(f->fonts, (f->n_fonts + 1) * sizeof(*grown));
+    struct ba_font **grown = realloc(f->fonts, (f->n_fonts + 1) * sizeof(*grown));
     if (!grown)
         return NULL;
     f->fonts = grown;
-    struct hy_font *font = calloc(1, sizeof(*font));
+    struct ba_font *font = calloc(1, sizeof(*font));
     if (!font)
         return NULL;
     font->family = strndup(family, len);
@@ -693,7 +693,7 @@ struct hy_font *hy_font_get(struct hy_fonts *f, const char *family, size_t len,
     return font->family && add_face(f, font, 0) >= 0 ? font : NULL;
 }
 
-int hy_font_glyph(struct hy_fonts *f, struct hy_font *font, uint32_t cp, int *face)
+int ba_font_glyph(struct ba_fonts *f, struct ba_font *font, uint32_t cp, int *face)
 {
     *face = 0;
     if (cp < 0x20)
@@ -718,7 +718,7 @@ int hy_font_glyph(struct hy_fonts *f, struct hy_font *font, uint32_t cp, int *fa
     return glyph;
 }
 
-static void use_size(struct hy_face *face, double size)
+static void use_size(struct ba_face *face, double size)
 {
     if (face->cur_size == size)
         return;
@@ -730,11 +730,11 @@ static void use_size(struct hy_face *face, double size)
     face->cur_size = size;
 }
 
-static struct hy_metric *load_metric(struct hy_sized *s, uint32_t cp, hb_codepoint_t glyph)
+static struct ba_metric *load_metric(struct ba_sized *s, uint32_t cp, hb_codepoint_t glyph)
 {
     if (glyph >= (hb_codepoint_t) s->face->ft->num_glyphs)
         return NULL;
-    struct hy_metric *m = &s->metrics[glyph];
+    struct ba_metric *m = &s->metrics[glyph];
     if (m->state)
         return m->state > 0 ? m : NULL;
     use_size(s->face, s->size);
@@ -744,8 +744,8 @@ static struct hy_metric *load_metric(struct hy_sized *s, uint32_t cp, hb_codepoi
         return NULL;
     }
     const FT_Glyph_Metrics *g = &s->face->ft->glyph->metrics;
-    bool rotate = s->face->vertical && cp >= HY_VERTICAL_FROM;
-    *m = (struct hy_metric) {
+    bool rotate = s->face->vertical && cp >= BA_VERTICAL_FROM;
+    *m = (struct ba_metric) {
         .adv_x = rotate ? g->vertAdvance : g->horiAdvance,
         .adv_y = g->vertAdvance,
         .bear_x = g->horiBearingX,
@@ -763,7 +763,7 @@ static hb_bool_t cb_nominal(hb_font_t *hb, void *data, hb_codepoint_t cp,
                             hb_codepoint_t *glyph, void *user)
 {
     (void) hb, (void) user;
-    struct hy_sized *s = data;
+    struct ba_sized *s = data;
     *glyph = char_index(s->face->ft, cp);
     if (!*glyph)
         return false;
@@ -775,7 +775,7 @@ static hb_bool_t cb_variation(hb_font_t *hb, void *data, hb_codepoint_t cp,
                               hb_codepoint_t var, hb_codepoint_t *glyph, void *user)
 {
     (void) hb, (void) user;
-    struct hy_sized *s = data;
+    struct ba_sized *s = data;
     *glyph = FT_Face_GetCharVariantIndex(s->face->ft, cp, var);
     if (!*glyph)
         return false;
@@ -786,14 +786,14 @@ static hb_bool_t cb_variation(hb_font_t *hb, void *data, hb_codepoint_t cp,
 static hb_position_t cb_h_advance(hb_font_t *hb, void *data, hb_codepoint_t glyph, void *user)
 {
     (void) hb, (void) user;
-    struct hy_metric *m = load_metric(data, 0, glyph);
+    struct ba_metric *m = load_metric(data, 0, glyph);
     return m ? m->adv_x : 0;
 }
 
 static hb_position_t cb_v_advance(hb_font_t *hb, void *data, hb_codepoint_t glyph, void *user)
 {
     (void) hb, (void) user;
-    struct hy_metric *m = load_metric(data, 0, glyph);
+    struct ba_metric *m = load_metric(data, 0, glyph);
     return m ? m->adv_y : 0;
 }
 
@@ -801,7 +801,7 @@ static hb_bool_t cb_v_origin(hb_font_t *hb, void *data, hb_codepoint_t glyph,
                              hb_position_t *x, hb_position_t *y, void *user)
 {
     (void) hb, (void) user;
-    struct hy_metric *m = load_metric(data, 0, glyph);
+    struct ba_metric *m = load_metric(data, 0, glyph);
     if (!m)
         return false;
     *x = m->bear_x - m->vbear_x;
@@ -813,7 +813,7 @@ static hb_position_t cb_kerning(hb_font_t *hb, void *data, hb_codepoint_t a,
                                 hb_codepoint_t b, void *user)
 {
     (void) hb, (void) user;
-    struct hy_sized *s = data;
+    struct ba_sized *s = data;
     FT_Vector kern;
     use_size(s->face, s->size);
     return FT_Get_Kerning(s->face->ft, a, b, FT_KERNING_DEFAULT, &kern) ? 0 : kern.x;
@@ -823,7 +823,7 @@ static hb_bool_t cb_extents(hb_font_t *hb, void *data, hb_codepoint_t glyph,
                             hb_glyph_extents_t *ext, void *user)
 {
     (void) hb, (void) user;
-    struct hy_metric *m = load_metric(data, 0, glyph);
+    struct ba_metric *m = load_metric(data, 0, glyph);
     if (!m)
         return false;
     *ext = (hb_glyph_extents_t) {m->bear_x, m->bear_y, m->width, -m->height};
@@ -835,7 +835,7 @@ static hb_bool_t cb_contour_point(hb_font_t *hb, void *data, hb_codepoint_t glyp
                                   void *user)
 {
     (void) hb, (void) user;
-    struct hy_sized *s = data;
+    struct ba_sized *s = data;
     use_size(s->face, s->size);
     if (FT_Load_Glyph(s->face->ft, glyph, FT_LOAD_DEFAULT |
                       FT_LOAD_IGNORE_GLOBAL_ADVANCE_WIDTH | FT_LOAD_IGNORE_TRANSFORM))
@@ -848,17 +848,17 @@ static hb_bool_t cb_contour_point(hb_font_t *hb, void *data, hb_codepoint_t glyp
     return true;
 }
 
-struct hy_sized *hy_face_sized(struct hy_fonts *f, struct hy_face *face, double size)
+struct ba_sized *ba_face_sized(struct ba_fonts *f, struct ba_face *face, double size)
 {
     for (int i = 0; i < face->n_sized; i++) {
         if (face->sized[i]->size == size)
             return face->sized[i];
     }
-    struct hy_sized **grown = realloc(face->sized, (face->n_sized + 1) * sizeof(*grown));
+    struct ba_sized **grown = realloc(face->sized, (face->n_sized + 1) * sizeof(*grown));
     if (!grown)
         return NULL;
     face->sized = grown;
-    struct hy_sized *s = calloc(1, sizeof(*s));
+    struct ba_sized *s = calloc(1, sizeof(*s));
     if (!s)
         return NULL;
     s->metrics = calloc(face->ft->num_glyphs + 1, sizeof(*s->metrics));
@@ -880,18 +880,18 @@ struct hy_sized *hy_face_sized(struct hy_fonts *f, struct hy_face *face, double 
     return s;
 }
 
-static bool deco_line(struct hy_outline *out, int32_t adv, int64_t scale,
+static bool deco_line(struct ba_outline *out, int32_t adv, int64_t scale,
                       int pos, int thick, bool flip)
 {
     int64_t size = (thick * scale + 0x8000) >> 16;
     int64_t top = -((pos * scale + 0x8000) >> 16) - (size >> 1);
-    if (top < -HY_COORD_MAX || top + size > HY_COORD_MAX)
+    if (top < -BA_COORD_MAX || top + size > BA_COORD_MAX)
         return true;
-    return hy_outline_rect(out, 0, flip ? top + size : top, adv, flip ? top : top + size);
+    return ba_outline_rect(out, 0, flip ? top + size : top, adv, flip ? top : top + size);
 }
 
-bool hy_glyph_outline(struct hy_sized *s, int glyph, int hinting, int deco,
-                      struct hy_outline *out, int32_t *advance)
+bool ba_glyph_outline(struct ba_sized *s, int glyph, int hinting, int deco,
+                      struct ba_outline *out, int32_t *advance)
 {
     FT_Int32 flags = FT_LOAD_NO_BITMAP | FT_LOAD_IGNORE_GLOBAL_ADVANCE_WIDTH |
                      FT_LOAD_IGNORE_TRANSFORM;
@@ -918,13 +918,13 @@ bool hy_glyph_outline(struct hy_sized *s, int glyph, int hinting, int deco,
     if (deco & DECO_ROTATE)
         adv = (ft->glyph->linearVertAdvance + 512) >> 10;
     *advance = adv;
-    if (!hy_outline_from_ft(out, src))
+    if (!ba_outline_from_ft(out, src))
         goto fail;
 
     TT_OS2 *os2 = os2_table(ft);
     if (deco & DECO_ROTATE) {
         int64_t desc = os2 ? (os2->sTypoDescender * scale + 0x8000) >> 16 : 0;
-        if (!hy_outline_rotate90(out, ft->glyph->metrics.vertAdvance + desc, -desc))
+        if (!ba_outline_rotate90(out, ft->glyph->metrics.vertAdvance + desc, -desc))
             goto fail;
     }
     if (adv <= 0)
@@ -942,14 +942,14 @@ bool hy_glyph_outline(struct hy_sized *s, int glyph, int hinting, int deco,
     return true;
 
 fail:
-    hy_outline_free(out);
+    ba_outline_free(out);
     return false;
 }
 
-struct hy_fonts *hy_fonts_create(ASS_Library *lib, FT_Library ft, const char *family,
+struct ba_fonts *ba_fonts_create(ASS_Library *lib, FT_Library ft, const char *family,
                                  const char *path, const char *config, int provider)
 {
-    struct hy_fonts *f = calloc(1, sizeof(*f));
+    struct ba_fonts *f = calloc(1, sizeof(*f));
     if (!f)
         return NULL;
     f->lib = lib;
@@ -971,8 +971,8 @@ struct hy_fonts *hy_fonts_create(ASS_Library *lib, FT_Library ft, const char *fa
         load_dir(lib);
         lib->fonts_dir_loaded = true;
     }
-    hy_fonts_update(f);
-#ifdef HY_FONTCONFIG
+    ba_fonts_update(f);
+#ifdef BA_FONTCONFIG
     if (provider == ASS_FONTPROVIDER_AUTODETECT || provider == ASS_FONTPROVIDER_FONTCONFIG)
         fc_scan(f, config);
 #else
@@ -982,7 +982,7 @@ struct hy_fonts *hy_fonts_create(ASS_Library *lib, FT_Library ft, const char *fa
     return f;
 }
 
-static void free_face(struct hy_face *face)
+static void free_face(struct ba_face *face)
 {
     for (int i = 0; i < face->n_sized; i++) {
         hb_font_destroy(face->sized[i]->hb);
@@ -995,7 +995,7 @@ static void free_face(struct hy_face *face)
     free(face);
 }
 
-void hy_fonts_free(struct hy_fonts *f)
+void ba_fonts_free(struct ba_fonts *f)
 {
     if (!f)
         return;
@@ -1012,7 +1012,7 @@ void hy_fonts_free(struct hy_fonts *f)
     free(f->default_family);
     free(f->default_path);
     hb_font_funcs_destroy(f->funcs);
-#ifdef HY_FONTCONFIG
+#ifdef BA_FONTCONFIG
     if (f->fallback_chars)
         FcCharSetDestroy(f->fallback_chars);
     if (f->fallbacks)

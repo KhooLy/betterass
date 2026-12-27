@@ -7,8 +7,8 @@
 #include "lib.h"
 #include "outline.h"
 
-#define HY_MAX_FACES 10
-#define HY_VERTICAL_FROM 0x02f1
+#define BA_MAX_FACES 10
+#define BA_VERTICAL_FROM 0x02f1
 
 enum {
     DECO_UNDERLINE = 1,
@@ -16,7 +16,7 @@ enum {
     DECO_ROTATE = 4,
 };
 
-struct hy_metric {
+struct ba_metric {
     int32_t adv_x, adv_y;
     int32_t bear_x, bear_y;
     int32_t vbear_x, vbear_y;
@@ -24,43 +24,43 @@ struct hy_metric {
     int8_t state;
 };
 
-struct hy_sized {
-    struct hy_face *face;
+struct ba_sized {
+    struct ba_face *face;
     double size;
     FT_Size_Metrics ft;
     hb_font_t *hb;
-    struct hy_metric *metrics;
+    struct ba_metric *metrics;
 };
 
-struct hy_face {
+struct ba_face {
     FT_Face ft;
     hb_font_t *hb;
     int uid;
     double cur_size;
     bool vertical;
     bool fake_italic, fake_bold;
-    struct hy_sized **sized;
+    struct ba_sized **sized;
     int n_sized;
 };
 
-struct hy_font {
+struct ba_font {
     char *family;
     unsigned bold, italic;
     bool vertical;
-    struct hy_face *faces[HY_MAX_FACES];
+    struct ba_face *faces[BA_MAX_FACES];
     int n_faces;
 };
 
-struct hy_fonts;
+struct ba_fonts;
 
-struct hy_fonts *hy_fonts_create(ASS_Library *lib, FT_Library ft, const char *family,
+struct ba_fonts *ba_fonts_create(ASS_Library *lib, FT_Library ft, const char *family,
                                  const char *path, const char *config, int provider);
-void hy_fonts_update(struct hy_fonts *fonts);
-void hy_fonts_free(struct hy_fonts *fonts);
+void ba_fonts_update(struct ba_fonts *fonts);
+void ba_fonts_free(struct ba_fonts *fonts);
 
-struct hy_font *hy_font_get(struct hy_fonts *fonts, const char *family, size_t len,
+struct ba_font *ba_font_get(struct ba_fonts *fonts, const char *family, size_t len,
                             unsigned bold, unsigned italic);
-int hy_font_glyph(struct hy_fonts *fonts, struct hy_font *font, uint32_t cp, int *face);
-struct hy_sized *hy_face_sized(struct hy_fonts *fonts, struct hy_face *face, double size);
-bool hy_glyph_outline(struct hy_sized *sized, int glyph, int hinting, int deco,
-                      struct hy_outline *out, int32_t *advance);
+int ba_font_glyph(struct ba_fonts *fonts, struct ba_font *font, uint32_t cp, int *face);
+struct ba_sized *ba_face_sized(struct ba_fonts *fonts, struct ba_face *face, double size);
+bool ba_glyph_outline(struct ba_sized *sized, int glyph, int hinting, int deco,
+                      struct ba_outline *out, int32_t *advance);

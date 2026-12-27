@@ -11,7 +11,7 @@ struct arg {
 };
 
 struct compiler {
-    struct hy_program *prog;
+    struct ba_program *prog;
     uint32_t cap_ops, cap_anims, cap_spans, cap_cps;
     bool oom;
 };
@@ -100,19 +100,19 @@ static bool grow(struct compiler *c, void *arr, uint32_t *cap, uint32_t need,
     return true;
 }
 
-static struct hy_op *emit(struct compiler *c, int code, int32_t anim)
+static struct ba_op *emit(struct compiler *c, int code, int32_t anim)
 {
-    struct hy_program *prog = c->prog;
+    struct ba_program *prog = c->prog;
     if (!grow(c, &prog->ops, &c->cap_ops, prog->n_ops + 1, sizeof(*prog->ops)))
         return NULL;
-    struct hy_op *op = &prog->ops[prog->n_ops++];
-    *op = (struct hy_op) {.code = code, .anim = anim};
+    struct ba_op *op = &prog->ops[prog->n_ops++];
+    *op = (struct ba_op) {.code = code, .anim = anim};
     return op;
 }
 
-static int32_t add_anim(struct compiler *c, struct hy_anim anim)
+static int32_t add_anim(struct compiler *c, struct ba_anim anim)
 {
-    struct hy_program *prog = c->prog;
+    struct ba_program *prog = c->prog;
     if (!grow(c, &prog->anims, &c->cap_anims, prog->n_anims + 1,
               sizeof(*prog->anims)))
         return -1;
@@ -132,12 +132,12 @@ static void push_arg(struct arg *args, int *n, const char *start, const char *en
 
 static double arg_num(struct arg a)
 {
-    return hy_strtod(a.start, NULL);
+    return ba_strtod(a.start, NULL);
 }
 
 static int32_t arg_int(struct arg a)
 {
-    return hy_strtoi32(a.start, 10);
+    return ba_strtoi32(a.start, 10);
 }
 
 static int32_t arg_hex(struct arg a)
@@ -145,7 +145,7 @@ static int32_t arg_hex(struct arg a)
     const char *s = a.start;
     while (*s == '&' || *s == 'H')
         s++;
-    return hy_strtoi32(s, 16);
+    return ba_strtoi32(s, 16);
 }
 
 static uint32_t bswap(uint32_t v)
@@ -153,9 +153,9 @@ static uint32_t bswap(uint32_t v)
     return v >> 24 | (v >> 8 & 0xff00) | (v & 0xff00) << 8 | v << 24;
 }
 
-static struct hy_str slice(struct compiler *c, const char *start, const char *end)
+static struct ba_str slice(struct compiler *c, const char *start, const char *end)
 {
-    return (struct hy_str) {start - c->prog->text, end - start};
+    return (struct ba_str) {start - c->prog->text, end - start};
 }
 
 static const struct tag *match_tag(const char **p)
@@ -177,7 +177,7 @@ static const char *split_args(const char *q, const char *end, struct arg *args,
 {
     for (;;) {
         if (q != end)
-            q = hy_skip_ws(q);
+            q = ba_skip_ws(q);
         const char *r = q;
         while (r != end && *r != ',' && *r != '\\' && *r != ')')
             r++;
@@ -209,7 +209,7 @@ static void compile_simple(struct compiler *c, const struct tag *tag,
     if (!ok)
         return;
 
-    struct hy_op *op = emit(c, tag->code, anim);
+    struct ba_op *op = emit(c, tag->code, anim);
     if (!op)
         return;
     op->sel = tag->sel;
@@ -236,7 +236,7 @@ static void compile_simple(struct compiler *c, const struct tag *tag,
         const char *s = args->start;
         if (tag->code == OP_FN && n) {
             op->has_arg = strncmp(s, "0", args->end - s) != 0;
-            s = hy_skip_ws(s);
+            s = ba_skip_ws(s);
         }
         if (op->has_arg)
             op->str = slice(c, s, args->end);
@@ -291,14 +291,14 @@ static void compile_simple(struct compiler *c, const struct tag *tag,
 
 static int32_t compile_anim(struct compiler *c, const struct arg *args, int n)
 {
-    struct hy_anim anim = {.accel = 1};
+    struct ba_anim anim = {.accel = 1};
     if (n == 4) {
         anim.t1 = arg_int(args[0]);
         anim.t2 = arg_int(args[1]);
         anim.accel = arg_num(args[2]);
     } else if (n == 3) {
-        anim.t1 = hy_dtoi32(arg_num(args[0]));
-        anim.t2 = hy_dtoi32(arg_num(args[1]));
+        anim.t1 = ba_dtoi32(arg_num(args[0]));
+        anim.t2 = ba_dtoi32(arg_num(args[1]));
     } else if (n == 2) {
         anim.accel = arg_num(args[0]);
     }
@@ -316,7 +316,7 @@ static void compile_tags(struct compiler *c, const char *p, const char *end,
             return;
         p++;
         if (p != end)
-            p = hy_skip_ws(p);
+            p = ba_skip_ws(p);
 
         q = p;
         while (q != end && *q != '(' && *q != '\\')
@@ -395,7 +395,7 @@ static uint32_t next_char(const char **str)
         uint32_t esc = 0;
         switch (p[1]) {
         case 'N': esc = '\n'; break;
-        case 'n': esc = HY_SOFT_BREAK; break;
+        case 'n': esc = BA_SOFT_BREAK; break;
         case 'h': esc = 0xa0; break;
         case '{': esc = '{'; break;
         case '}': esc = '}'; break;
@@ -433,7 +433,7 @@ static bool has_hard_overrides(const char *s)
     return false;
 }
 
-static int drawing_mode(const struct hy_program *prog, uint32_t from, int mode)
+static int drawing_mode(const struct ba_program *prog, uint32_t from, int mode)
 {
     for (uint32_t i = from; i < prog->n_ops; i++) {
         if (prog->ops[i].code == OP_P)
@@ -444,13 +444,13 @@ static int drawing_mode(const struct hy_program *prog, uint32_t from, int mode)
 
 static bool compile_text(struct compiler *c)
 {
-    struct hy_program *prog = c->prog;
+    struct ba_program *prog = c->prog;
     const char *p = prog->text;
     const char *last_brace = strrchr(p, '}');
     int drawing = 0;
 
     while (*p && !c->oom) {
-        struct hy_span span = {.op = prog->n_ops, .cp = prog->n_cps};
+        struct ba_span span = {.op = prog->n_ops, .cp = prog->n_cps};
         while (*p == '{' && last_brace && p < last_brace) {
             uint32_t from = prog->n_ops;
             const char *close = strchr(p, '}');
@@ -492,22 +492,22 @@ static bool compile_text(struct compiler *c)
     return !c->oom;
 }
 
-struct hy_program *hy_compile(const char *text)
+struct ba_program *ba_compile(const char *text)
 {
-    struct hy_program *prog = calloc(1, sizeof(*prog));
+    struct ba_program *prog = calloc(1, sizeof(*prog));
     if (!prog)
         return NULL;
     struct compiler c = {.prog = prog};
     prog->text = strdup(text);
     if (!prog->text || !compile_text(&c)) {
-        hy_program_free(prog);
+        ba_program_free(prog);
         return NULL;
     }
     prog->hard_overrides = has_hard_overrides(prog->text);
     return prog;
 }
 
-void hy_program_free(struct hy_program *prog)
+void ba_program_free(struct ba_program *prog)
 {
     if (!prog)
         return;
