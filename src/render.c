@@ -407,7 +407,8 @@ static void lay_out_frame(ASS_Renderer *r)
                 e->Layer, e->ReadOrder, r->active.v[i], 0, -1,
             };
     }
-    qsort(r->pending.v, r->pending.n, sizeof(*r->pending.v), cmp_pending);
+    if (r->pending.n > 1)
+        qsort(r->pending.v, r->pending.n, sizeof(*r->pending.v), cmp_pending);
     clear_desks(r, false);
     ba_pool_run(r->pool, draw_batch, r, (r->pending.n + BATCH - 1) / BATCH);
     for (int i = 0; i < r->pending.n; i++)
