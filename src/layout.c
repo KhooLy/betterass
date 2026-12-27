@@ -1332,12 +1332,14 @@ static bool fit_crop(struct drawer *d)
 static void pick_lods(struct ba_desk *desk, const struct ba_draw *w)
 {
     double sigma = fmin(blur_sigma(w->filter.blur_x), blur_sigma(w->filter.blur_y));
+    bool sharp = (w->filter.flags & (MASK_BORDER | MASK_BOX)) == MASK_BORDER;
     for (int i = 0; i < w->n; i++) {
         struct ba_item *it = &desk->items.v[w->first + i];
-        double scale = pixel_scale(it->fill, it->shape->box, sigma);
+        double scale = pixel_scale(it->fill, it->shape->box, sharp ? 0 : sigma);
         it->lod = ba_find_lod(desk, it->shape->id, 0, &it->shape->o, scale);
         if (!it->stroke)
             continue;
+        scale = pixel_scale(it->fill, it->shape->box, sigma);
         scale /= fmin(it->stroke->sx, it->stroke->sy);
         for (int k = 0; k < 2; k++) {
             if (!it->stroke->ready || it->stroke->o[k].n_pts)
