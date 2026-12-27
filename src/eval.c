@@ -1,3 +1,4 @@
+#include <limits.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -192,17 +193,20 @@ static void start_effect(struct ba_eval *s)
     s->collides = false;
 }
 
-static double anim_power(const struct ba_eval *s, int anim)
+static double anim_power(struct ba_eval *s, int anim)
 {
     if (anim < 0)
         return 1;
     const struct ba_anim *a = &s->prog->anims[anim];
     int32_t t1 = a->t1, t2 = a->t2 ? a->t2 : s->event->Duration;
     int32_t t = s->r->now - s->event->Start;
-    if (t < t1)
+    if (t < t1) {
+        ba_steady(s, t1);
         return 0;
+    }
     if (t >= t2)
         return 1;
+    ba_unsteady(s);
     return pow((double) (int32_t) ((uint32_t) t - t1) / (int32_t) ((uint32_t) t2 - t1), a->accel);
 }
 
@@ -230,7 +234,7 @@ static double above(double v, double lo)
     return v < lo ? lo : v;
 }
 
-static int fade_at(const struct ba_eval *s, const struct ba_op *op)
+static int fade_at(struct ba_eval *s, const struct ba_op *op)
 {
     int32_t t1 = op->fade.t[0], t2 = op->fade.t[1], t3 = op->fade.t[2], t4 = op->fade.t[3];
     const int32_t *a = op->fade.a;
@@ -240,12 +244,17 @@ static int fade_at(const struct ba_eval *s, const struct ba_op *op)
         t3 = (uint32_t) t4 - t3;
     }
     long long now = s->r->now - s->event->Start;
-    if (now < t1)
+    if (now < t1) {
+        ba_steady(s, t1);
         return a[0];
-    if (now >= t2 && now < t3)
+    }
+    if (now >= t2 && now < t3) {
+        ba_steady(s, t3);
         return a[1];
+    }
     if (now >= t4 && now >= t2)
         return a[2];
+    ba_unsteady(s);
     bool in = now < t2;
     int32_t from = in ? t1 : t3, to = in ? t2 : t4;
     double k = (double) (int32_t) ((uint32_t) now - from) / (int32_t) ((uint32_t) to - from);
@@ -269,6 +278,10 @@ static void place_moving(struct ba_eval *s, const struct ba_op *op)
         t1 = 0;
         t2 = s->event->Duration;
     }
+    if (t < t1)
+        ba_steady(s, t1);
+    else if (t < t2)
+        ba_unsteady(s);
     double k = t <= t1 ? 0 : t >= t2 ? 1 :
                (double) (int32_t) ((uint32_t) t - t1) / (int32_t) ((uint32_t) t2 - t1);
     place(s, k * (op->move.x2 - op->move.x1) + op->move.x1,
@@ -512,8 +525,11 @@ bool ba_eval_event(struct ba_eval *s, ASS_Renderer *r, ASS_Event *event,
         .wrap = r->track->WrapStyle,
         .clip = {0, 0, r->track->PlayResX, r->track->PlayResY},
         .collides = true,
+        .until = LLONG_MAX,
     };
     start_effect(s);
+    if (s->evt)
+        ba_unsteady(s);
     s->explicit = s->evt || prog->hard_overrides;
     reset_look(s, NULL);
     s->alignment = s->style->Alignment;

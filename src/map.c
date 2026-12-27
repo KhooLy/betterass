@@ -78,6 +78,11 @@ void *ba_map_get(struct ba_map *map, const void *key, size_t len, uint32_t now,
     return n + 1;
 }
 
+void ba_map_touch(void *value, uint32_t now)
+{
+    ((struct ba_node *) value - 1)->used = now;
+}
+
 static size_t sweep(struct ba_map *map, uint32_t now, uint32_t age)
 {
     size_t total = 0;

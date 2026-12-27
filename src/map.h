@@ -21,5 +21,6 @@ struct ba_map {
 
 void *ba_map_get(struct ba_map *map, const void *key, size_t len, uint32_t now,
                  bool *fresh);
+void ba_map_touch(void *value, uint32_t now);
 size_t ba_map_trim(struct ba_map *map, size_t limit, uint32_t now);
 void ba_map_clear(struct ba_map *map);

@@ -719,6 +719,10 @@ static void karaoke(struct layout *t)
             t->cells[k].reset = false;
         if (effect != FX_KF)
             t1 = t0;
+        if (now < t0)
+            ba_steady(t->s, t0);
+        else if (now < t1)
+            ba_unsteady(t->s);
         int32_t x = now < t0 ? -100000000 : now >= t1 ? 100000000 :
                     fill_edge(t, from, i, (double) (now - t0) / (t1 - t0));
         for (int k = from; k < i; k++) {

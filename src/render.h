@@ -144,6 +144,17 @@ struct ba_sprite {
     int back_x, back_y;
 };
 
+struct ba_kept {
+    ASS_Event event;
+    struct ba_program *prog;
+    struct ba_sprite sprite;
+    struct ba_draw *draws;
+    int cap;
+    long long from, until;
+    uint32_t used;
+    bool live;
+};
+
 #define BA_VEC(type) struct { type *v; int n, cap; }
 
 struct ba_index {
@@ -222,6 +233,10 @@ struct ass_renderer {
     size_t solid_size;
     bool forget;
 
+    BA_VEC(struct ba_kept) kept;
+    uint64_t kept_for, config;
+    uint32_t trimmed;
+
     struct ba_index index;
     bool stateless, history_dependent;
     unsigned round;
@@ -249,6 +264,7 @@ struct ba_eval {
     int effect;
     int32_t timing, skip_timing;
     bool reset;
+    long long until;
 
     enum { SCROLL_LR, SCROLL_RL, SCROLL_TB, SCROLL_BT } scroll;
     double scroll_shift;
@@ -272,6 +288,17 @@ static inline uint32_t ba_fade(uint32_t c, int fade)
         return c;
     uint32_t a = c & 0xff, b = fade;
     return (c & 0xffffff00) | (uint8_t) (a - ((uint64_t) a * b + 0x7f) / 0xff + b);
+}
+
+static inline void ba_steady(struct ba_eval *s, long long until)
+{
+    until += s->event->Start;
+    s->until = until < s->until ? until : s->until;
+}
+
+static inline void ba_unsteady(struct ba_eval *s)
+{
+    s->until = s->r->now;
 }
 
 struct ba_vec ba_layout_res(const ASS_Renderer *r);
