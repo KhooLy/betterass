@@ -749,12 +749,26 @@ INLINE void find_flat(uint16_t *restrict out, const uint16_t *restrict s, int w)
     }
 }
 
-INLINE void grow_patch(uint8_t *restrict d, const uint16_t *near, const uint16_t *far)
+INLINE uint16_t toward(uint16_t near, uint16_t far)
 {
-    uint16_t row[PATCH + 2], wide[2 * PATCH];
-    lerp3(row, near - 1, far - 1, PATCH + 2);
-    grow_row(wide, row + 1, PATCH);
-    narrow(d, wide, 2 * PATCH);
+    return (uint16_t) (3 * near + far + 2) >> 2;
+}
+
+INLINE uint8_t level_of(uint16_t v)
+{
+    v = (uint16_t) (v + 32) >> 6;
+    return v > 255 ? 255 : v;
+}
+
+INLINE void grow_patch(uint8_t *restrict d, const uint16_t *restrict near,
+                       const uint16_t *restrict far)
+{
+    for (int i = 0; i < PATCH; i++) {
+        uint16_t left = toward(near[i - 1], far[i - 1]), mid = toward(near[i], far[i]);
+        uint16_t right = toward(near[i + 1], far[i + 1]);
+        d[2 * i] = level_of(toward(mid, left));
+        d[2 * i + 1] = level_of(toward(mid, right));
+    }
 }
 
 KERNEL("avx2", bool, grow_out, (struct blur *b, struct ba_bitmap *out), (b, out))
