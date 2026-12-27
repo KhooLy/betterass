@@ -1621,6 +1621,7 @@ bool ba_layout_event(struct ba_eval *s)
     ASS_Renderer *r = s->r;
     struct ba_desk *desk = s->desk;
     if (unseen(s)) {
+        s->until = s->hidden_until;
         struct ba_sprite *none = ba_push(&desk->sprites);
         if (none)
             *none = (struct ba_sprite) {.first = desk->draws.n, .dir = 1, .varies = true};

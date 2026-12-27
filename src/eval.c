@@ -550,6 +550,16 @@ static bool add_span(struct ba_eval *s, const struct ba_span *span, int *last_ef
     return true;
 }
 
+static bool sets_alpha(int code)
+{
+    return code == OP_ALPHA || code == OP_ALPHA_ALL || code == OP_FADE;
+}
+
+static long long sooner(long long a, long long b)
+{
+    return a < b ? a : b;
+}
+
 bool ba_eval_event(struct ba_eval *s, struct ba_desk *desk, ASS_Event *event,
                    const struct ba_program *prog)
 {
@@ -564,6 +574,7 @@ bool ba_eval_event(struct ba_eval *s, struct ba_desk *desk, ASS_Event *event,
         .clip = {0, 0, r->track->PlayResX, r->track->PlayResY},
         .collides = true,
         .until = LLONG_MAX,
+        .hidden_until = LLONG_MAX,
     };
     start_effect(s);
     if (s->evt)
@@ -576,18 +587,25 @@ bool ba_eval_event(struct ba_eval *s, struct ba_desk *desk, ASS_Event *event,
     desk->looks.n = desk->cells.n = desk->drawings.n = desk->glyphs.n = 0;
     int last_effect = FX_NONE, anim = -1;
     double k = 1;
+    long long until = s->until, anim_until = LLONG_MAX;
     for (uint32_t i = 0; i < prog->n_spans; i++) {
         const struct ba_span *span = &prog->spans[i];
         for (uint32_t j = 0; j < span->n_ops; j++) {
             const struct ba_op *op = &prog->ops[span->op + j];
+            s->until = LLONG_MAX;
             if (op->anim != anim) {
                 anim = op->anim;
                 k = anim_power(s, anim);
+                anim_until = s->until;
             }
             run_op(s, op, k);
+            until = sooner(until, s->until);
+            if (sets_alpha(op->code))
+                s->hidden_until = sooner(s->hidden_until, sooner(anim_until, s->until));
         }
         if ((span->n_cps || span->drawing.len) && !add_span(s, span, &last_effect))
             return false;
     }
+    s->until = until;
     return desk->cells.n > 0;
 }

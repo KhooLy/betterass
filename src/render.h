@@ -344,7 +344,7 @@ struct ba_eval {
     int effect;
     int32_t timing, skip_timing;
     bool reset;
-    long long until;
+    long long until, hidden_until;
 
     enum ba_scroll scroll;
     double scroll_shift;
