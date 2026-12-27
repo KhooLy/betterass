@@ -49,7 +49,7 @@ struct ass_scene {
 struct ba_sketch *ba_sketch_new(void);
 struct ba_sketch *ba_sketch_ref(struct ba_sketch *s);
 void ba_sketch_unref(struct ba_sketch *s);
-bool ba_sketch_path(struct ba_sketch *s, int layer, int side, const struct ba_path *p,
+bool ba_sketch_path(struct ba_sketch *s, int layer, int side, struct ba_scratch *scratch,
                     const struct ba_rect *box);
 bool ba_sketch_bounds(const struct ba_path *p, struct ba_rect crop, struct ba_rect *box);
 void ba_sketch_blur(struct ba_layer *l, double var_x, double var_y, int be);

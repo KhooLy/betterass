@@ -629,6 +629,7 @@ static bool flat_room(struct ba_scratch *s, size_t flat, size_t runs)
     }
     if (runs > s->n_runs) {
         free(s->runs);
+    free(s->pts);
         s->runs = malloc(runs * sizeof(*s->runs));
         s->n_runs = s->runs ? runs : 0;
     }

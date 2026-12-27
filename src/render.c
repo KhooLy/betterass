@@ -14,7 +14,7 @@
 #define FRAME_BUDGET 2.5
 #define PROGRAM_LIMIT 20000
 #define KEEP_FRAMES 16
-#define FORGET_FRAMES 1000
+#define FORGET_FRAMES 240
 #define BATCH 8
 #define CLIP_ROOM 64
 
@@ -35,10 +35,10 @@ bool ba_vec_reserve(void *vec, int n, size_t size)
 static struct ba_program **program_of(ASS_Renderer *r, const char *text)
 {
     bool fresh;
-    struct ba_program **slot = ba_map_get(&r->programs, text, strlen(text),
+    struct ba_program **slot = ba_map_get(&r->programs, text, strlen(text) + 1,
                                           r->frame, &fresh);
     if (fresh) {
-        *slot = ba_compile(text);
+        *slot = ba_compile(ba_map_key(&r->programs, slot));
         ba_map_publish(&r->programs, slot);
     }
     return slot;
@@ -1024,7 +1024,7 @@ static void trim_caches(ASS_Renderer *r)
         r->config++;
     }
     uint32_t age = r->mask_bytes > r->mask_limit / 2 ? KEEP_FRAMES :
-                   r->mask_bytes > r->mask_limit / 4 ? 8 * KEEP_FRAMES : 1000;
+                   r->mask_bytes > r->mask_limit / 4 ? 4 * KEEP_FRAMES : 6 * KEEP_FRAMES;
     r->mask_bytes -= ba_map_tidy(&r->masks, r->frame, age, 16);
     r->mask_bytes -= ba_map_tidy(&r->clips, r->frame, age, 16);
     r->mask_bytes -= ba_map_tidy(&r->clipped, r->frame, age, 16);

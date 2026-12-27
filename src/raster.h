@@ -34,6 +34,8 @@ struct ba_scratch {
     uint16_t *flat;
     int *runs;
     size_t n_flat, n_runs;
+    float *pts;
+    int cap_pts;
 };
 
 void ba_path_free(struct ba_path *p);

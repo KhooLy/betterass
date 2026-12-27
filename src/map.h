@@ -29,6 +29,7 @@ void ba_map_init(struct ba_map *map, size_t value_size, void (*drop)(void *value
 bool ba_map_grow(struct ba_map *map);
 void *ba_map_get(struct ba_map *map, const void *key, size_t len, uint32_t now,
                  bool *fresh);
+const void *ba_map_key(const struct ba_map *map, const void *value);
 void ba_map_publish(struct ba_map *map, void *value);
 void ba_map_touch(void *value, uint32_t now);
 size_t ba_map_tidy(struct ba_map *map, uint32_t now, uint32_t age, uint32_t share);

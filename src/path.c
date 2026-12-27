@@ -168,6 +168,12 @@ bool ba_path_simplify(struct ba_path *out, const struct ba_outline *o, double sc
         ok = add_contour(out, x, y, n, tol, keep, stack);
         from = i + 1;
     }
+    if (ok && out->n) {
+        float *fx = realloc(out->x, out->n * sizeof(*fx)), *fy = realloc(out->y, out->n * sizeof(*fy));
+        out->x = fx ? fx : out->x;
+        out->y = fy ? fy : out->y;
+        out->cap = out->n;
+    }
     free(l.v);
     free(keep);
     free(stack);

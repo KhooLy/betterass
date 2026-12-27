@@ -58,7 +58,7 @@ struct ba_span {
 };
 
 struct ba_program {
-    char *text;
+    const char *text;
     struct ba_op *ops;
     struct ba_anim *anims;
     struct ba_span *spans;

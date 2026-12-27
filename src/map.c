@@ -100,6 +100,11 @@ void *ba_map_get(struct ba_map *map, const void *key, size_t len, uint32_t now,
     return n + 1;
 }
 
+const void *ba_map_key(const struct ba_map *map, const void *value)
+{
+    return (const char *) value + map->value_size;
+}
+
 void ba_map_publish(struct ba_map *map, void *value)
 {
     struct ba_node *n = (struct ba_node *) value - 1, **slot = &map->slots[n->hash & (map->cap - 1)];

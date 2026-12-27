@@ -291,7 +291,7 @@ static void sketch_edge(struct ba_scratch *s, const struct ba_draw *d, bool box,
     if (box) {
         box_path(s, d);
         if (ba_sketch_bounds(&s->path, d->crop, at))
-            ba_sketch_path(out, 1, 0, &s->path, at);
+            ba_sketch_path(out, 1, 0, s, at);
         return;
     }
     struct ba_rect side[2];
@@ -304,10 +304,10 @@ static void sketch_edge(struct ba_scratch *s, const struct ba_draw *d, bool box,
         return;
     *at = some[0] && some[1] ? join_rects(side[0], side[1]) : side[some[0] ? 0 : 1];
     if (some[1])
-        ba_sketch_path(out, 1, 1, &s->path, at);
+        ba_sketch_path(out, 1, 1, s, at);
     border_path(s, d, 0);
     if (some[0])
-        ba_sketch_path(out, 1, 0, &s->path, at);
+        ba_sketch_path(out, 1, 0, s, at);
 }
 
 static void set_part(struct ba_sketch *s, struct ba_bitmap *b, int part, int layer,
@@ -338,7 +338,7 @@ static void sketch_mask(struct ba_scratch *s, const struct ba_draw *d, struct ba
     if (p.fill) {
         fill_path(s, d);
         if (ba_sketch_bounds(&s->path, d->crop, &at)) {
-            ba_sketch_path(k, 0, 0, &s->path, &at);
+            ba_sketch_path(k, 0, 0, s, &at);
             ba_sketch_blur(&k->layers[0], p.soft_fill ? p.vx : 0, p.soft_fill ? p.vy : 0,
                            p.soft_fill ? d->filter.be : 0);
             fill = layer_area(&k->layers[0], at);
@@ -455,7 +455,7 @@ static void clip_job(void *ctx, int i, int worker)
         ba_raster(s, &m->b, m->crop);
     } else if (ba_sketch_bounds(&s->path, m->crop, &at)) {
         struct ba_sketch *k = ba_sketch_new();
-        if (k && ba_sketch_path(k, 0, 0, &s->path, &at)) {
+        if (k && ba_sketch_path(k, 0, 0, s, &at)) {
             ba_sketch_blur(&k->layers[0], 0, 0, 0);
             m->b = layer_area(&k->layers[0], at);
             set_part(k, &m->b, SKETCH_FILL, 0, NULL);

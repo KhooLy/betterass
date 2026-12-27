@@ -492,18 +492,29 @@ static bool compile_text(struct compiler *c)
     return !c->oom;
 }
 
+static void fit(void *arr, uint32_t n, size_t size)
+{
+    void **slot = arr, *less = n ? realloc(*slot, n * size) : NULL;
+    if (less)
+        *slot = less;
+}
+
 struct ba_program *ba_compile(const char *text)
 {
     struct ba_program *prog = calloc(1, sizeof(*prog));
     if (!prog)
         return NULL;
     struct compiler c = {.prog = prog};
-    prog->text = strdup(text);
-    if (!prog->text || !compile_text(&c)) {
+    prog->text = text;
+    if (!compile_text(&c)) {
         ba_program_free(prog);
         return NULL;
     }
     prog->hard_overrides = has_hard_overrides(prog->text);
+    fit(&prog->ops, prog->n_ops, sizeof(*prog->ops));
+    fit(&prog->anims, prog->n_anims, sizeof(*prog->anims));
+    fit(&prog->spans, prog->n_spans, sizeof(*prog->spans));
+    fit(&prog->cps, prog->n_cps, sizeof(*prog->cps));
     return prog;
 }
 
@@ -511,7 +522,6 @@ void ba_program_free(struct ba_program *prog)
 {
     if (!prog)
         return;
-    free(prog->text);
     free(prog->ops);
     free(prog->anims);
     free(prog->spans);

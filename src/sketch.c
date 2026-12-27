@@ -1,5 +1,6 @@
 #include <math.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "sketch.h"
 
@@ -53,13 +54,21 @@ bool ba_sketch_bounds(const struct ba_path *p, struct ba_rect crop, struct ba_re
     return box->x0 < box->x1 && box->y0 < box->y1;
 }
 
-bool ba_sketch_path(struct ba_sketch *s, int layer, int side, const struct ba_path *p,
+bool ba_sketch_path(struct ba_sketch *s, int layer, int side, struct ba_scratch *scratch,
                     const struct ba_rect *box)
 {
     struct ba_layer *l = &s->layers[layer];
-    struct ba_point *pts = malloc((3 * (size_t) p->n + 1) * sizeof(*pts));
-    if (!pts)
-        return false;
+    const struct ba_path *p = &scratch->path;
+    struct ba_point *pts;
+    if (scratch->cap_pts < 3 * p->n + 1) {
+        int cap = 4 * p->n + 1024;
+        float *grown = realloc(scratch->pts, cap * sizeof(*pts));
+        if (!grown)
+            return false;
+        scratch->pts = grown;
+        scratch->cap_pts = cap;
+    }
+    pts = (struct ba_point *) scratch->pts;
     l->w = box->x1 - box->x0;
     l->h = box->y1 - box->y0;
     int n = 0;
@@ -84,8 +93,10 @@ bool ba_sketch_path(struct ba_sketch *s, int layer, int side, const struct ba_pa
             a = b;
         }
     }
-    struct ba_point *fit = realloc(pts, (n + 1) * sizeof(*pts));
-    l->pts[side] = fit ? fit : pts;
+    l->pts[side] = malloc((n + 1) * sizeof(*pts));
+    if (!l->pts[side])
+        return false;
+    memcpy(l->pts[side], pts, n * sizeof(*pts));
     l->n[side] = n;
     s->size += (n + 1) * sizeof(*pts);
     return true;
