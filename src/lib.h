@@ -31,7 +31,7 @@ enum ba_section {
 };
 
 struct ba_index {
-    int *order;
+    int *order, *stacked, *rank;
     long long *max_end;
     int n, leaves;
     uint64_t generation;

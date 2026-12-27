@@ -441,22 +441,40 @@ static void prepare_ahead(ASS_Renderer *r, double began)
     ba_run_shape_jobs(r);
 }
 
+static void line_up(ASS_Renderer *r)
+{
+    const struct ba_index *x = &r->track->parser_priv->index;
+    int words = (r->track->n_events + 63) / 64;
+    r->pending.n = 0;
+    if (!ba_vec_reserve(&r->pending, r->active.n, sizeof(*r->pending.v)) ||
+        !ba_vec_reserve(&r->due, words, sizeof(*r->due.v)))
+        return;
+    memset(r->due.v, 0, words * sizeof(*r->due.v));
+    for (int i = 0; i < r->active.n; i++) {
+        int rank = x->rank[r->active.v[i]];
+        r->due.v[rank / 64] |= 1ull << rank % 64;
+    }
+    bool sorted = true;
+    for (int i = 0; i < words; i++) {
+        for (uint64_t left = r->due.v[i]; left; left &= left - 1) {
+            int event = x->stacked[64 * i + __builtin_ctzll(left)];
+            const ASS_Event *e = &r->track->events[event];
+            if (!e->Text || e->Style < 0 || e->Style >= r->track->n_styles)
+                continue;
+            struct ba_pending *p = &r->pending.v[r->pending.n++];
+            *p = (struct ba_pending) {e->Layer, e->ReadOrder, event, 0, -1};
+            sorted &= r->pending.n == 1 || cmp_pending(p - 1, p) < 0;
+        }
+    }
+    if (!sorted)
+        qsort(r->pending.v, r->pending.n, sizeof(*r->pending.v), cmp_pending);
+}
+
 static void lay_out_frame(ASS_Renderer *r)
 {
     check_kept(r);
     find_overlapping(r, r->now);
-    r->pending.n = 0;
-    if (!ba_vec_reserve(&r->pending, r->active.n, sizeof(*r->pending.v)))
-        return;
-    for (int i = 0; i < r->active.n; i++) {
-        const ASS_Event *e = &r->track->events[r->active.v[i]];
-        if (e->Text && e->Style >= 0 && e->Style < r->track->n_styles)
-            r->pending.v[r->pending.n++] = (struct ba_pending) {
-                e->Layer, e->ReadOrder, r->active.v[i], 0, -1,
-            };
-    }
-    if (r->pending.n > 1)
-        qsort(r->pending.v, r->pending.n, sizeof(*r->pending.v), cmp_pending);
+    line_up(r);
     clear_desks(r, false);
     ba_pool_run(r->pool, draw_batch, r, (r->pending.n + BATCH - 1) / BATCH);
     for (int i = 0; i < r->pending.n; i++)
@@ -1198,7 +1216,7 @@ void ass_renderer_done(ASS_Renderer *r)
     for (int i = 0; i < r->n_desks; i++)
         free_desk(&r->desks[i]);
     void *lists[] = {
-        r->desks, r->pending.v, r->draws.v, r->sprites.v,
+        r->desks, r->pending.v, r->due.v, r->draws.v, r->sprites.v,
         r->stroke_jobs.v, r->lod_jobs.v, r->mask_jobs.v, r->rim_jobs.v, r->clip_jobs.v, r->cut_jobs.v,
         r->active.v, r->images[0].v, r->images[1].v, r->marks[0].v, r->marks[1].v,
         r->pictures[0].v, r->pictures[1].v, r->slots.v, r->solid,

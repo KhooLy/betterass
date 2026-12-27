@@ -286,6 +286,7 @@ struct ass_renderer {
     struct ba_desk *desks;
     int n_desks;
     BA_VEC(struct ba_pending) pending;
+    BA_VEC(uint64_t) due;
 
     BA_VEC(struct ba_draw) draws;
     BA_VEC(struct ba_sprite) sprites;
