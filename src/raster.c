@@ -167,17 +167,17 @@ static void add_edge(struct band *b, float x0, float y0, float x1, float y1)
 typedef float vec4 __attribute__((vector_size(16)));
 typedef int32_t ivec4 __attribute__((vector_size(16)));
 
-static vec4 running_sum(vec4 v, float *sum)
+INLINE vec4 running_sum(vec4 v, vec4 *sum)
 {
     vec4 zero = {0};
     v += __builtin_shufflevector(zero, v, 0, 4, 5, 6);
     v += __builtin_shufflevector(zero, v, 0, 1, 4, 5);
     v += *sum;
-    *sum = v[3];
+    *sum = __builtin_shufflevector(v, v, 3, 3, 3, 3);
     return v;
 }
 
-static ivec4 coverage(vec4 v)
+INLINE ivec4 coverage(vec4 v)
 {
     vec4 one = {1, 1, 1, 1};
     vec4 a = (vec4) ((ivec4) v & 0x7fffffff);
@@ -186,34 +186,53 @@ static ivec4 coverage(vec4 v)
     return __builtin_convertvector(a * 255 + 0.5f, ivec4);
 }
 
-static void resolve_block(uint8_t *dst, float *acc, float *sum)
+INLINE void resolve_block(uint8_t *dst, float *acc, vec4 *sum)
 {
-    typedef uint8_t bytes4 __attribute__((vector_size(4)));
-    for (int i = 0; i < 16; i += 4) {
-        vec4 v;
-        memcpy(&v, acc + i, sizeof(v));
-        bytes4 out = __builtin_convertvector(coverage(running_sum(v, sum)), bytes4);
-        memcpy(dst + i, &out, 4);
-    }
-    memset(acc, 0, 16 * sizeof(*acc));
+    typedef uint8_t bytes16 __attribute__((vector_size(16)));
+    vec4 v[4], none = {0};
+    memcpy(v, acc, sizeof(v));
+    ivec4 all = {0};
+    for (int i = 0; i < 4; i++)
+        all |= coverage(running_sum(v[i], sum)) << 8 * i;
+    bytes16 out = (bytes16) all;
+    out = __builtin_shufflevector(out, out, 0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+    memcpy(dst, &out, sizeof(out));
+    for (int i = 0; i < 4; i++)
+        memcpy(acc + 4 * i, &none, sizeof(none));
 }
 
-static void resolve_row(uint8_t *dst, float *acc, uint8_t *hit, int w)
+INLINE int skip_blocks(const uint8_t *hit, int i, int blocks)
 {
-    float sum = 0;
-    int blocks = (w + 15) / 16;
-    for (int i = 0; i < blocks; i++) {
-        if (!hit[i]) {
-            const uint8_t *next = memchr(hit + i, 1, blocks - i);
-            int end = next ? next - hit : blocks;
-            float a = fabsf(sum);
-            memset(dst + 16 * i, a >= 1 ? 255 : (int) (a * 255 + 0.5f), 16 * (end - i));
-            i = end;
-            if (i == blocks)
-                break;
+    if (++i >= blocks || hit[i])
+        return i;
+    const uint8_t *next = memchr(hit + i, 1, blocks - i);
+    return next ? next - hit : blocks;
+}
+
+KERNEL("avx2", void, resolve_rows, (struct ba_bitmap *out, const struct band *b, int y),
+       (out, b, y))
+{
+    int blocks = (b->w + 15) / 16;
+    for (int row = 0; row < b->h; row++) {
+        uint8_t *dst = out->px + (size_t) (y + row) * out->stride;
+        float *acc = b->acc + (size_t) row * b->stride;
+        uint8_t *hit = b->hit + (size_t) row * b->hit_stride;
+        vec4 sum = {0};
+        for (int i = 0; i < blocks; i++) {
+            if (!hit[i]) {
+                int end = skip_blocks(hit, i, blocks);
+                memset(dst + 16 * i, coverage(sum)[0], 16 * (end - i));
+                i = end;
+                if (i == blocks)
+                    break;
+            }
+            hit[i] = 0;
+            resolve_block(dst + 16 * i, acc + 16 * i, &sum);
         }
-        hit[i] = 0;
-        resolve_block(dst + 16 * i, acc + 16 * i, &sum);
+        for (int x = b->w; x < b->w + SPILL; x++) {
+            acc[x] = 0;
+            hit[x >> 4] = 0;
+        }
     }
 }
 
@@ -460,15 +479,7 @@ bool ba_raster(struct ba_scratch *s, struct ba_bitmap *b, struct ba_rect crop)
     for (int y = 0; y < b->h; y += rows) {
         band.h = b->h - y < rows ? b->h - y : rows;
         add_path(&band, &s->path, x0, y0 + y);
-        for (int i = 0; i < band.h; i++) {
-            float *acc = band.acc + (size_t) i * band.stride;
-            uint8_t *hit = band.hit + (size_t) i * band.hit_stride;
-            resolve_row(b->px + (size_t) (y + i) * b->stride, acc, hit, b->w);
-            for (int x = b->w; x < b->w + SPILL; x++) {
-                acc[x] = 0;
-                hit[x >> 4] = 0;
-            }
-        }
+        resolve_rows(b, &band, y);
     }
     return true;
 }
