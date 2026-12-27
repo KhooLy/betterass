@@ -90,7 +90,7 @@ bool ba_sketch_path(struct ba_sketch *s, int layer, int side, struct ba_scratch 
         for (; i < end; i++) {
             struct ba_point b = {p->x[i] - box->x0, p->y[i] - box->y0};
             bool seen = (a.y > 0 || b.y > 0) && (a.y < l->h || b.y < l->h) &&
-                        (a.x < l->w || b.x < l->w);
+                        (a.x < l->w + MAX_STEP || b.x < l->w + MAX_STEP);
             if (seen && !joined) {
                 if (n)
                     pts[n++] = (struct ba_point) {SKETCH_BREAK, 0};
