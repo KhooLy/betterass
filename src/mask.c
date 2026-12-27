@@ -4,6 +4,8 @@
 
 #include "render.h"
 
+#define PROOF 512.0
+
 static void drop_shape(void *v)
 {
     ba_outline_free(&((struct ba_shape *) v)->o);
@@ -95,12 +97,38 @@ void ba_mask_maps(ASS_Renderer *r)
     ba_map_init(&r->clipped, sizeof(struct ba_clipped), drop_clipped, clipped_size);
 }
 
+static void drop_covered_side(struct ba_scratch *s, struct ba_outline o[2])
+{
+    struct ba_rect all = {-(1 << 20), -(1 << 20), 1 << 20, 1 << 20};
+    struct ba_rect a = ba_outline_cbox(&o[0]), b = ba_outline_cbox(&o[1]);
+    double w = fmax((double) a.x1 - a.x0, (double) b.x1 - b.x0);
+    double h = fmax((double) a.y1 - a.y0, (double) b.y1 - b.y0);
+    double scale = fmin(1.0 / 64, PROOF / fmax(w, h));
+    double m[3][3] = {{scale, 0, 0}, {0, scale, 0}, {0, 0, 1}};
+    struct ba_bitmap side[2] = {0};
+    bool ok = o[0].n_pts && o[1].n_pts;
+    for (int k = 0; ok && k < 2; k++) {
+        struct ba_path path = {0};
+        s->path.n = s->path.n_ends = 0;
+        ok = ba_path_simplify(&path, &o[k], scale) && ba_path_add(&s->path, &path, m) &&
+             ba_raster(s, &side[k], all);
+        ba_path_free(&path);
+    }
+    if (ok && ba_bitmap_within(&side[1], &side[0], 8))
+        ba_outline_free(&o[1]);
+    else if (ok && ba_bitmap_within(&side[0], &side[1], 8))
+        ba_outline_free(&o[0]);
+    ba_bitmap_free(&side[0]);
+    ba_bitmap_free(&side[1]);
+}
+
 static void stroke_job(void *ctx, int i, int worker)
 {
-    (void) worker;
     ASS_Renderer *r = ctx;
     struct ba_stroke *s = r->stroke_jobs.v[i];
     s->ready = ba_stroke(s->o, &s->src->o, s->sx, s->sy, s->bx, s->by, 16);
+    if (s->ready)
+        drop_covered_side(&r->scratch[worker], s->o);
 }
 
 struct ba_lod *ba_find_lod(struct ba_desk *desk, uint32_t id, int side,
@@ -211,12 +239,12 @@ static bool join(struct ba_bitmap *a, struct ba_bitmap *b)
 }
 
 static void raster_border(struct ba_scratch *s, const struct ba_draw *d,
-                          struct ba_bitmap *out)
+                          struct ba_bitmap *out, const struct ba_soft *soft)
 {
     struct ba_bitmap side[2] = {0};
     for (int k = 0; k < 2; k++) {
         border_path(s, d, k);
-        ba_raster(s, &side[k], d->crop);
+        ba_raster_soft(s, &side[k], d->crop, soft);
     }
     join(&side[0], &side[1]);
     ba_bitmap_free(&side[1]);
@@ -393,21 +421,21 @@ static void mask_job(void *ctx, int i, int worker)
         return;
     }
     struct plan p = plan_mask(d);
+    const struct ba_soft soft = ba_soft(p.vx, p.vy, d->filter.be), sharp = {0};
 
     if (p.fill) {
         fill_path(s, d);
-        ba_raster(s, &m->fill, d->crop);
-        if (p.soft_fill)
-            ba_bitmap_blur(s, &m->fill, p.vx, p.vy, d->filter.be);
+        ba_raster_soft(s, &m->fill, d->crop, p.soft_fill ? &soft : &sharp);
+        ba_bitmap_blur(s, &m->fill, p.soft_fill ? &soft : &sharp);
     }
     if (p.see_edge || (p.edge && p.see_shadow)) {
         if (p.box) {
             box_path(s, d);
-            ba_raster(s, &m->border, d->crop);
+            ba_raster_soft(s, &m->border, d->crop, &soft);
         } else {
-            raster_border(s, d, &m->border);
+            raster_border(s, d, &m->border, &soft);
         }
-        ba_bitmap_blur(s, &m->border, p.vx, p.vy, d->filter.be);
+        ba_bitmap_blur(s, &m->border, &soft);
     }
 
     if (p.cut_edge && !p.in_shadow)

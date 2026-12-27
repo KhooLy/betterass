@@ -11,6 +11,7 @@ deps = [
     dependency('zlib'),
 ]
 flags = ['-D_GNU_SOURCE', '-Wno-missing-field-initializers']
+flags += cc.get_supported_arguments('-fno-trapping-math', '-fno-math-errno')
 
 fontconfig = dependency('fontconfig', required: false)
 if fontconfig.found()

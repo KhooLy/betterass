@@ -10,9 +10,14 @@
 #define SIMD
 #endif
 
+#define INLINE static inline __attribute__((always_inline))
+
 #define ALIGN 64
 #define BAND_CELLS (1 << 16)
-#define BLUR_KEEP 3.0
+#define BLUR_KEEP 0.8
+#define SPILL 3
+#define EDGES 128
+#define MAX_PIECES 12
 
 static int align_up(int v, int a)
 {
@@ -202,14 +207,19 @@ static void resolve_block(uint8_t *dst, float *acc, float *sum)
 static void resolve_row(uint8_t *dst, float *acc, uint8_t *hit, int w)
 {
     float sum = 0;
-    for (int x = 0; x < w; x += 16) {
-        if (hit[x >> 4]) {
-            hit[x >> 4] = 0;
-            resolve_block(dst + x, acc + x, &sum);
-        } else {
+    int blocks = (w + 15) / 16;
+    for (int i = 0; i < blocks; i++) {
+        if (!hit[i]) {
+            const uint8_t *next = memchr(hit + i, 1, blocks - i);
+            int end = next ? next - hit : blocks;
             float a = fabsf(sum);
-            memset(dst + x, a >= 1 ? 255 : (int) (a * 255 + 0.5f), 16);
+            memset(dst + 16 * i, a >= 1 ? 255 : (int) (a * 255 + 0.5f), 16 * (end - i));
+            i = end;
+            if (i == blocks)
+                break;
         }
+        hit[i] = 0;
+        resolve_block(dst + 16 * i, acc + 16 * i, &sum);
     }
 }
 
@@ -230,33 +240,181 @@ static bool band_room(struct ba_scratch *s, size_t acc, size_t hit)
     return s->acc && s->hit;
 }
 
+struct step {
+    float a[EDGES], b[EDGES], c[EDGES];
+    int32_t y[EDGES], x[EDGES];
+};
+
+struct edges {
+    float x0[EDGES], y0[EDGES], x1[EDGES], y1[EDGES];
+    struct step step[2];
+    int32_t hard[EDGES];
+};
+
+INLINE int32_t weigh_step(struct step *s, int i, float x0, float x1, float dy)
+{
+    float lo = lesser(x0, x1), hi = greater(x0, x1);
+    int32_t cell = lo;
+    float left = cell + 1 - lo, right = greater(hi - cell - 1, 0), span = hi - lo;
+    float per = 0.5f / greater(span, 1e-6f);
+    float bent = left * left * per, plain = left - span * 0.5f;
+    float first = right > 0 ? bent : plain;
+    float both = 1 - right * right * per;
+    s->x[i] = cell;
+    s->a[i] = dy * first;
+    s->b[i] = dy * (both - first);
+    s->c[i] = dy * (1 - both);
+    return right > 1;
+}
+
+SIMD static void split_edges(struct edges *restrict e, float w, float h, int n)
+{
+    int32_t last = h - 1;
+    for (int i = 0; i < n; i++) {
+        float x0 = e->x0[i], y0 = e->y0[i], x1 = e->x1[i], y1 = e->y1[i];
+        float top = lesser(y0, y1), bottom = greater(y0, y1);
+        float xt = y0 < y1 ? x0 : x1, xb = y0 < y1 ? x1 : x0, dir = y0 < y1 ? 1 : -1;
+        float xmin = lesser(x0, x1), xmax = greater(x0, x1);
+        int32_t row = top;
+        float turn = lesser(bottom, row + 1), tall = greater(bottom - top, 1e-6f);
+        float xm = lesser(greater(xt + (xb - xt) * ((turn - top) / tall), xmin), xmax);
+        xm = bottom > turn ? xm : xb;
+        int32_t bad = weigh_step(&e->step[0], i, xt, xm, dir * (turn - top)) |
+                      weigh_step(&e->step[1], i, xm, xb, dir * (bottom - turn));
+        int32_t good = (xmin >= 0) & (xmax <= w) & (top >= 0) & (bottom <= h) &
+                       (bottom <= row + 2);
+        e->hard[i] = bad | !good;
+        e->step[0].y[i] = row < last ? row : last;
+        e->step[1].y[i] = row + 1 < last ? row + 1 : last;
+    }
+}
+
+static void add_step(struct band *b, const struct step *s, int i)
+{
+    int x = s->x[i];
+    float *cell = b->acc + (size_t) s->y[i] * b->stride + x;
+    uint8_t *hit = b->hit + (size_t) s->y[i] * b->hit_stride;
+    cell[0] += s->a[i];
+    cell[1] += s->b[i];
+    cell[2] += s->c[i];
+    hit[x >> 4] = 1;
+    hit[(x + 2) >> 4] = 1;
+}
+
+static void add_pieces(struct band *b, struct edges *e, int n)
+{
+    split_edges(e, b->w, b->h, n);
+    for (int i = 0; i < n; i++) {
+        if (e->hard[i]) {
+            add_edge(b, e->x0[i], e->y0[i], e->x1[i], e->y1[i]);
+            continue;
+        }
+        add_step(b, &e->step[0], i);
+        add_step(b, &e->step[1], i);
+    }
+}
+
+static int cut_edge(struct edges *out, int n, const struct edges *e, int i, int pieces)
+{
+    float x = e->x0[i], y = e->y0[i], part = 1.0f / pieces;
+    float dx = (e->x1[i] - x) * part, dy = (e->y1[i] - y) * part;
+    for (int k = 0; k < pieces; k++) {
+        out->x0[n + k] = x + k * dx;
+        out->y0[n + k] = y + k * dy;
+        out->x1[n + k] = x + (k + 1) * dx;
+        out->y1[n + k] = y + (k + 1) * dy;
+    }
+    out->x1[n + pieces - 1] = e->x1[i];
+    out->y1[n + pieces - 1] = e->y1[i];
+    return n + pieces;
+}
+
+static void add_edges(struct band *b, struct edges *e, struct edges *cut, int n)
+{
+    int n_cut = 0;
+    split_edges(e, b->w, b->h, n);
+    for (int i = 0; i < n; i++) {
+        if (!e->hard[i]) {
+            add_step(b, &e->step[0], i);
+            add_step(b, &e->step[1], i);
+            continue;
+        }
+        float reach = greater(fabsf(e->x1[i] - e->x0[i]), fabsf(e->y1[i] - e->y0[i]));
+        if (!(reach < MAX_PIECES - 1)) {
+            add_edge(b, e->x0[i], e->y0[i], e->x1[i], e->y1[i]);
+            continue;
+        }
+        if (n_cut > EDGES - MAX_PIECES) {
+            add_pieces(b, cut, n_cut);
+            n_cut = 0;
+        }
+        n_cut = cut_edge(cut, n_cut, e, i, (int) (reach * 1.01f) + 1);
+    }
+    add_pieces(b, cut, n_cut);
+}
+
+SIMD static void subtract(float *restrict d, const float *restrict s, float v, int n)
+{
+    for (int i = 0; i < n; i++)
+        d[i] = s[i] - v;
+}
+
 static void add_path(struct band *band, const struct ba_path *p, float dx, float dy)
 {
-    for (int c = 0, i = 0; c < p->n_ends; c++) {
-        int end = p->end[c];
-        float x0 = p->x[end - 1] - dx, y0 = p->y[end - 1] - dy;
-        for (; i < end; i++) {
-            float x1 = p->x[i] - dx, y1 = p->y[i] - dy;
-            add_edge(band, x0, y0, x1, y1);
-            x0 = x1;
-            y0 = y1;
+    struct edges e, cut;
+    for (int from = 0, c = 0; from < p->n; from += EDGES) {
+        int n = p->n - from < EDGES ? p->n - from : EDGES;
+        subtract(e.x1, p->x + from, dx, n);
+        subtract(e.y1, p->y + from, dy, n);
+        memcpy(e.x0 + 1, e.x1, (n - 1) * sizeof(float));
+        memcpy(e.y0 + 1, e.y1, (n - 1) * sizeof(float));
+        e.x0[0] = from ? p->x[from - 1] - dx : 0;
+        e.y0[0] = from ? p->y[from - 1] - dy : 0;
+        for (; c < p->n_ends; c++) {
+            int start = c ? p->end[c - 1] : 0;
+            if (start >= from + n)
+                break;
+            if (start < from || start == p->end[c])
+                continue;
+            e.x0[start - from] = p->x[p->end[c] - 1] - dx;
+            e.y0[start - from] = p->y[p->end[c] - 1] - dy;
         }
+        add_edges(band, &e, &cut, n);
+    }
+}
+
+#define LANES 8
+
+SIMD static void extent(const float *v, int n, float *low, float *high)
+{
+    float lo[LANES], hi[LANES];
+    for (int k = 0; k < LANES; k++) {
+        lo[k] = 1e9f;
+        hi[k] = -1e9f;
+    }
+    int i = 0;
+    for (; i + LANES <= n; i += LANES) {
+        for (int k = 0; k < LANES; k++) {
+            lo[k] = lesser(v[i + k], lo[k]);
+            hi[k] = greater(v[i + k], hi[k]);
+        }
+    }
+    for (int k = 0; i < n; i++, k++) {
+        lo[k] = lesser(v[i], lo[k]);
+        hi[k] = greater(v[i], hi[k]);
+    }
+    *low = lo[0];
+    *high = hi[0];
+    for (int k = 1; k < LANES; k++) {
+        *low = lesser(*low, lo[k]);
+        *high = greater(*high, hi[k]);
     }
 }
 
 static void path_bounds(const struct ba_path *p, float b[4])
 {
-    float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
-    for (int i = 0; i < p->n; i++) {
-        x0 = lesser(p->x[i], x0);
-        x1 = greater(p->x[i], x1);
-        y0 = lesser(p->y[i], y0);
-        y1 = greater(p->y[i], y1);
-    }
-    b[0] = x0;
-    b[1] = y0;
-    b[2] = x1;
-    b[3] = y1;
+    extent(p->x, p->n, &b[0], &b[2]);
+    extent(p->y, p->n, &b[1], &b[3]);
 }
 
 bool ba_raster(struct ba_scratch *s, struct ba_bitmap *b, struct ba_rect crop)
@@ -270,7 +428,7 @@ bool ba_raster(struct ba_scratch *s, struct ba_bitmap *b, struct ba_rect crop)
     if (!ba_bitmap_alloc(b, x0, y0, x1 - x0, y1 - y0))
         return false;
 
-    struct band band = {.w = b->w, .stride = align_up(b->w + 2, 16)};
+    struct band band = {.w = b->w, .stride = align_up(b->w + SPILL, 16)};
     band.hit_stride = band.stride / 16;
     int rows = BAND_CELLS / band.stride;
     rows = rows < 16 ? 16 : rows;
@@ -288,7 +446,7 @@ bool ba_raster(struct ba_scratch *s, struct ba_bitmap *b, struct ba_rect crop)
             float *acc = band.acc + (size_t) i * band.stride;
             uint8_t *hit = band.hit + (size_t) i * band.hit_stride;
             resolve_row(b->px + (size_t) (y + i) * b->stride, acc, hit, b->w);
-            for (int x = b->w; x < b->w + 2; x++) {
+            for (int x = b->w; x < b->w + SPILL; x++) {
                 acc[x] = 0;
                 hit[x >> 4] = 0;
             }
@@ -334,6 +492,31 @@ SIMD static void mul_row(uint8_t *restrict d, const uint8_t *restrict a,
 {
     for (int i = 0; i < n; i++)
         d[i] = (uint16_t) (a[i] * (uint8_t) (b[i] ^ flip) + 255) >> 8;
+}
+
+SIMD static bool row_within(const uint8_t *restrict a, const uint8_t *restrict b, int n,
+                            uint8_t slack)
+{
+    uint8_t over = 0;
+    for (int i = 0; i < n; i++) {
+        uint8_t room = b[i] > 255 - slack ? 255 : b[i] + slack;
+        over |= a[i] > room;
+    }
+    return !over;
+}
+
+bool ba_bitmap_within(const struct ba_bitmap *a, const struct ba_bitmap *b, int slack)
+{
+    if (!a->px)
+        return true;
+    if (!b->px || a->x < b->x || a->y < b->y || a->x + a->w > b->x + b->w ||
+        a->y + a->h > b->y + b->h)
+        return false;
+    for (int y = a->y; y < a->y + a->h; y++) {
+        if (!row_within(pixel(a, a->x, y), pixel(b, a->x, y), a->w, slack))
+            return false;
+    }
+    return true;
 }
 
 void ba_bitmap_max(struct ba_bitmap *dst, const struct ba_bitmap *src)
@@ -413,13 +596,13 @@ static uint16_t *plane_row(const struct ba_plane *p, int y)
     return p->px + (size_t) y * p->stride + 32;
 }
 
-SIMD static void widen(uint16_t *restrict d, const uint8_t *restrict s, int n)
+INLINE void widen(uint16_t *restrict d, const uint8_t *restrict s, int n)
 {
     for (int i = 0; i < n; i++)
         d[i] = s[i] << 6;
 }
 
-SIMD static void narrow(uint8_t *restrict d, const uint16_t *restrict s, int n)
+INLINE void narrow(uint8_t *restrict d, const uint16_t *restrict s, int n)
 {
     for (int i = 0; i < n; i++) {
         uint16_t v = (s[i] + 32) >> 6;
@@ -427,39 +610,20 @@ SIMD static void narrow(uint8_t *restrict d, const uint16_t *restrict s, int n)
     }
 }
 
-SIMD static void blend4(uint16_t *restrict d, const uint16_t *a, const uint16_t *b,
-                        const uint16_t *c, const uint16_t *e, int n)
-{
-    for (int i = 0; i < n; i++) {
-        uint16_t outer = (uint16_t) (a[i] + e[i]) >> 1;
-        uint16_t inner = (uint16_t) (b[i] + c[i]) >> 1;
-        d[i] = (uint16_t) (outer + 3 * inner + 2) >> 2;
-    }
-}
-
-SIMD static void lerp3(uint16_t *restrict d, const uint16_t *near, const uint16_t *far, int n)
+INLINE void lerp3(uint16_t *restrict d, const uint16_t *near, const uint16_t *far, int n)
 {
     for (int i = 0; i < n; i++)
         d[i] = (uint16_t) (3 * near[i] + far[i] + 2) >> 2;
 }
 
-SIMD static void tri(uint16_t *restrict d, const uint16_t *a, const uint16_t *b,
-                     const uint16_t *c, int n)
+INLINE void tri(uint16_t *restrict d, const uint16_t *a, const uint16_t *b,
+                const uint16_t *c, int n)
 {
     for (int i = 0; i < n; i++)
         d[i] = (uint16_t) (a[i] + 2 * b[i] + c[i] + 2) >> 2;
 }
 
-SIMD static void shrink_row(uint16_t *restrict d, const uint16_t *restrict s, int n)
-{
-    for (int i = 0; i < n; i++) {
-        uint16_t outer = (uint16_t) (s[2 * i - 1] + s[2 * i + 2]) >> 1;
-        uint16_t inner = (uint16_t) (s[2 * i] + s[2 * i + 1]) >> 1;
-        d[i] = (uint16_t) (outer + 3 * inner + 2) >> 2;
-    }
-}
-
-SIMD static void grow_row(uint16_t *restrict d, const uint16_t *restrict s, int n)
+INLINE void grow_row(uint16_t *restrict d, const uint16_t *restrict s, int n)
 {
     for (int i = 0; i < n; i++) {
         d[2 * i] = (uint16_t) (3 * s[i] + s[i - 1] + 2) >> 2;
@@ -467,26 +631,35 @@ SIMD static void grow_row(uint16_t *restrict d, const uint16_t *restrict s, int 
     }
 }
 
-SIMD static void weigh4(uint16_t *restrict d, const uint16_t *const *a,
-                        const uint16_t *const *b, const uint16_t *w, int n)
+INLINE uint16_t weigh_pair(const uint16_t *a, const uint16_t *b, uint16_t w, int i)
 {
-    const uint16_t *a0 = a[0], *a1 = a[1], *a2 = a[2], *a3 = a[3];
-    const uint16_t *b0 = b[0], *b1 = b[1], *b2 = b[2], *b3 = b[3];
-    uint16_t w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3];
-    for (int i = 0; i < n; i++) {
-        uint16_t s0 = (uint32_t) (uint16_t) (a0[i] + b0[i]) * w0 >> 16;
-        uint16_t s1 = (uint32_t) (uint16_t) (a1[i] + b1[i]) * w1 >> 16;
-        uint16_t s2 = (uint32_t) (uint16_t) (a2[i] + b2[i]) * w2 >> 16;
-        uint16_t s3 = (uint32_t) (uint16_t) (a3[i] + b3[i]) * w3 >> 16;
-        d[i] += s0 + s1 + s2 + s3;
-    }
+    return (uint32_t) (uint16_t) (a[i] + b[i]) * w >> 16;
 }
 
-SIMD static void weigh_first(uint16_t *restrict d, const uint16_t *restrict s,
-                             uint16_t w, int bias, int n)
+INLINE void weigh(uint16_t *restrict d, const uint16_t *const *at, const uint16_t *w,
+                  int r, int n)
 {
-    for (int i = 0; i < n; i++)
-        d[i] = ((uint32_t) s[i] * w >> 16) + bias;
+    const uint16_t *const *a = at, *const *b = at;
+    uint16_t bias = (r + 1) / 2, mid = w[0];
+    int t = r & 1 ? 1 : 2;
+    if (r & 1) {
+        const uint16_t *restrict c = at[0], *restrict a1 = a[-1], *restrict b1 = b[1];
+        for (int i = 0; i < n; i++)
+            d[i] = ((uint32_t) c[i] * mid >> 16) + bias + weigh_pair(a1, b1, w[1], i);
+    } else {
+        const uint16_t *restrict c = at[0];
+        const uint16_t *restrict a1 = a[-1], *restrict b1 = b[1];
+        const uint16_t *restrict a2 = a[-2], *restrict b2 = b[2];
+        for (int i = 0; i < n; i++)
+            d[i] = ((uint32_t) c[i] * mid >> 16) + bias + weigh_pair(a1, b1, w[1], i) +
+                   weigh_pair(a2, b2, w[2], i);
+    }
+    for (t++; t <= r; t += 2) {
+        const uint16_t *restrict a1 = a[-t], *restrict b1 = b[t];
+        const uint16_t *restrict a2 = a[-t - 1], *restrict b2 = b[t + 1];
+        for (int i = 0; i < n; i++)
+            d[i] += weigh_pair(a1, b1, w[t], i) + weigh_pair(a2, b2, w[t + 1], i);
+    }
 }
 
 static void clear_edges(const struct ba_plane *p)
@@ -510,20 +683,6 @@ static int make_kernel(uint16_t *w, double var)
     for (int i = 0; i <= r; i++)
         w[i] = lrint(fmin(g[i] / sum * 65536, 65535));
     return r;
-}
-
-#define BLOCK 64
-#define UNEVEN 0xffff
-
-SIMD static void find_flat(uint16_t *restrict out, const uint16_t *restrict s, int w)
-{
-    for (int x = 0; x < w; x += BLOCK, out++) {
-        int n = w - x < BLOCK ? w - x : BLOCK;
-        uint16_t odd = 0, v = s[x];
-        for (int i = 0; i < n; i++)
-            odd |= s[x + i] ^ v;
-        *out = odd ? UNEVEN : v;
-    }
 }
 
 struct blur {
@@ -556,37 +715,84 @@ static void swap_planes(struct blur *b)
     b->q = t;
 }
 
-static bool shrink(struct blur *b, bool vertical)
+SIMD static bool grow_across(struct blur *b)
 {
-    int w = vertical ? b->p->w : b->p->w / 2, h = vertical ? b->p->h / 2 : b->p->h;
-    if (!next_plane(b, w, h))
+    int w = b->p->w, h = b->p->h;
+    if (!next_plane(b, w * 2, h))
         return false;
-    for (int y = 0; y < h; y++) {
-        if (vertical)
-            blend4(plane_row(b->q, y), row_or_blank(b, 2 * y - 1), row_or_blank(b, 2 * y),
-                   row_or_blank(b, 2 * y + 1), row_or_blank(b, 2 * y + 2), w);
-        else
-            shrink_row(plane_row(b->q, y), plane_row(b->p, y), w);
-    }
+    for (int y = 0; y < h; y++)
+        grow_row(plane_row(b->q, y), plane_row(b->p, y), w);
     swap_planes(b);
     return true;
 }
 
-static bool grow(struct blur *b, bool vertical)
+SIMD static bool grow_down(struct blur *b)
 {
     int w = b->p->w, h = b->p->h;
-    if (!next_plane(b, vertical ? w : w * 2, vertical ? h * 2 : h))
+    if (!next_plane(b, w, h * 2))
         return false;
+    for (int y = 0; y < 2 * h; y++)
+        lerp3(plane_row(b->q, y), plane_row(b->p, y / 2),
+              row_or_blank(b, y & 1 ? y / 2 + 1 : y / 2 - 1), w);
+    swap_planes(b);
+    return true;
+}
+
+#define PATCH 32
+#define UNEVEN 0xffff
+
+INLINE void find_flat(uint16_t *restrict out, const uint16_t *restrict s, int w)
+{
+    for (int x = 0; x < w; x += PATCH) {
+        int from = x - 1, n = (w - x < PATCH ? w - x : PATCH) + 2;
+        uint16_t odd = 0, v = s[x];
+        for (int i = 0; i < n; i++)
+            odd |= s[from + i] ^ v;
+        *out++ = odd ? UNEVEN : v;
+    }
+}
+
+INLINE void grow_patch(uint8_t *restrict d, const uint16_t *near, const uint16_t *far)
+{
+    uint16_t row[PATCH + 2], wide[2 * PATCH];
+    lerp3(row, near - 1, far - 1, PATCH + 2);
+    grow_row(wide, row + 1, PATCH);
+    narrow(d, wide, 2 * PATCH);
+}
+
+SIMD static bool grow_out(struct blur *b, struct ba_bitmap *out)
+{
+    int w = b->p->w, h = b->p->h, patches = (w + PATCH - 1) / PATCH;
+    if (!next_plane(b, 4 * patches, 1))
+        return false;
+    uint16_t *flat[3];
+    for (int i = 0; i < 3; i++)
+        flat[i] = b->q->px + i * patches;
+    memset(flat[0], 0, patches * sizeof(uint16_t));
+    find_flat(flat[1], plane_row(b->p, 0), w);
     for (int y = 0; y < h; y++) {
         const uint16_t *cur = plane_row(b->p, y);
-        if (vertical) {
-            lerp3(plane_row(b->q, 2 * y), cur, row_or_blank(b, y - 1), w);
-            lerp3(plane_row(b->q, 2 * y + 1), cur, row_or_blank(b, y + 1), w);
-        } else {
-            grow_row(plane_row(b->q, y), cur, w);
+        const uint16_t *above = row_or_blank(b, y - 1), *below = row_or_blank(b, y + 1);
+        uint8_t *d = out->px + (size_t) 2 * y * out->stride;
+        find_flat(flat[2], below, w);
+        for (int i = 0; i < patches; i++) {
+            int x = i * PATCH;
+            uint16_t v = flat[1][i];
+            if (v != UNEVEN && v == flat[0][i] && v == flat[2][i]) {
+                uint16_t level = (v + 32) >> 6;
+                level = level > 255 ? 255 : level;
+                memset(d + 2 * x, level, 2 * PATCH);
+                memset(d + out->stride + 2 * x, level, 2 * PATCH);
+                continue;
+            }
+            grow_patch(d + 2 * x, cur + x, above + x);
+            grow_patch(d + out->stride + 2 * x, cur + x, below + x);
         }
+        uint16_t *first = flat[0];
+        flat[0] = flat[1];
+        flat[1] = flat[2];
+        flat[2] = first;
     }
-    swap_planes(b);
     return true;
 }
 
@@ -595,111 +801,223 @@ struct kernel {
     int r;
 };
 
-static void convolve_span(const struct blur *b, const struct kernel *k, int y, int x, int n,
-                          bool vertical)
+struct image {
+    const struct ba_bitmap *b;
+    int x, y, w, h;
+};
+
+#define BLOCK 64
+#define STRIP 512
+#define ROW (STRIP + 128)
+#define RING 64
+#define TRACK_FROM 16384
+
+struct strip {
+    const struct blur *b;
+    const struct image *in;
+    const struct kernel *kx, *ky;
+    struct ba_bitmap *out;
+    uint16_t *ring, *line;
+    int x, n, w, h, blocks;
+    bool track;
+    int runs[STRIP / BLOCK];
+};
+
+static uint16_t *ring_row(const struct strip *s, int y)
 {
-    uint16_t *d = plane_row(b->q, y) + x;
-    const uint16_t *s = plane_row(b->p, y) + x;
-    weigh_first(d, s, k->w[0], (k->r + 1) / 2, n);
-    for (int t = 1; t <= k->r; t += 4) {
-        const uint16_t *lo[4], *hi[4];
-        for (int i = 0; i < 4; i++) {
-            bool used = t + i <= k->r;
-            lo[i] = !used ? b->s->blank + 32 : vertical ? row_or_blank(b, y - t - i) + x :
-                    s - t - i;
-            hi[i] = !used ? b->s->blank + 32 : vertical ? row_or_blank(b, y + t + i) + x :
-                    s + t + i;
-        }
-        weigh4(d, lo, hi, k->w + t, n);
-    }
+    return s->ring + (size_t) (y & (RING - 1)) * ROW;
 }
 
-static void fill(uint16_t *d, uint16_t v, int n)
+INLINE bool same_bytes(const uint8_t *restrict a, const uint8_t *restrict b, int n)
 {
+    uint8_t odd = 0;
     for (int i = 0; i < n; i++)
-        d[i] = v;
+        odd |= a[i] ^ b[i];
+    return !odd;
 }
 
-static bool flat_room(struct ba_scratch *s, size_t flat, size_t runs)
+INLINE void compare_above(const struct strip *s, int y, bool *same, int blocks)
 {
-    if (flat > s->n_flat) {
-        free(s->flat);
-        s->flat = malloc(flat * sizeof(*s->flat));
-        s->n_flat = s->flat ? flat : 0;
+    const struct ba_bitmap *b = s->in->b;
+    int row = y - s->in->y, left = s->in->x - s->x;
+    if (row < 0 || row > b->h || !y) {
+        memset(same, y > 0, blocks);
+        return;
     }
-    if (runs > s->n_runs) {
-        free(s->runs);
-        s->runs = malloc(runs * sizeof(*s->runs));
-        s->n_runs = s->runs ? runs : 0;
-    }
-    return s->flat && s->runs;
-}
-
-static void convolve_row(const struct blur *b, const struct kernel *k, int y, bool vertical,
-                         const uint16_t *flat, const bool *even)
-{
-    int w = b->p->w, from = 0;
-    for (int x = 0, i = 0; x < w; x += BLOCK, i++) {
-        if (!even[i])
+    const uint8_t *px = row < b->h ? b->px + (size_t) row * b->stride : NULL;
+    const uint8_t *above = row ? b->px + (size_t) (row - 1) * b->stride : NULL;
+    for (int i = 0; i < blocks; i++) {
+        int from = (i - 1) * BLOCK - left, to = from + BLOCK;
+        if (from >= 0 && to <= b->w && px && above) {
+            same[i] = same_bytes(px + from, above + from, BLOCK);
             continue;
-        if (x > from)
-            convolve_span(b, k, y, from, x - from, vertical);
-        from = x + BLOCK < w ? x + BLOCK : w;
-        fill(plane_row(b->q, y) + x, flat[i], from - x);
+        }
+        from = from > 0 ? from : 0;
+        to = to < b->w ? to : b->w;
+        same[i] = from >= to || (px && above && same_bytes(px + from, above + from, to - from));
     }
-    if (from < w)
-        convolve_span(b, k, y, from, w - from, vertical);
 }
 
-static bool convolve(struct blur *b, double var, bool vertical)
+INLINE const uint16_t *source_row(const struct strip *s, int y)
 {
-    struct kernel k = {0};
-    k.r = make_kernel(k.w, var);
-    int w = b->p->w, h = b->p->h, blocks = (w + BLOCK - 1) / BLOCK;
-    if (!next_plane(b, w, h))
+    const struct ba_bitmap *b = s->in->b;
+    uint16_t *line = s->line + 32;
+    int row = y - s->in->y, left = s->in->x - s->x, end = s->n + 32;
+    if (row < 0 || row >= b->h) {
+        memset(line - 32, 0, 2 * (end + 32));
+        return line;
+    }
+    int from = left > -32 ? left : -32, to = left + b->w < end ? left + b->w : end;
+    if (from >= to) {
+        memset(line - 32, 0, 2 * (end + 32));
+        return line;
+    }
+    memset(line - 32, 0, 2 * (from + 32));
+    widen(line + from, b->px + (size_t) row * b->stride + from - left, to - from);
+    memset(line + to, 0, 2 * (end - to));
+    return line;
+}
+
+INLINE void across(const struct strip *s, uint16_t *d, const uint16_t *line, int from, int n)
+{
+    const uint16_t *at[61];
+    int r = s->kx->r;
+    line += from;
+    if (!r) {
+        memcpy(d + from, line, 2 * n);
+        return;
+    }
+    if (s->track && !memcmp(line - r, line - r + 1, 2 * (n + 2 * r - 1))) {
+        for (int i = 0; i < n; i++)
+            d[from + i] = line[0];
+        return;
+    }
+    for (int t = -r; t <= r; t++)
+        at[r + t] = line + t;
+    weigh(d + from, at + r, s->kx->w, r, n);
+}
+
+INLINE void down(const struct strip *s, int y, int from, int n, bool still)
+{
+    uint16_t sum[STRIP];
+    const uint16_t *at[61], *v = ring_row(s, y) + from;
+    int r = s->ky->r;
+    if (r && !still) {
+        for (int t = -r; t <= r; t++)
+            at[r + t] = y + t < 0 || y + t >= s->h ? s->b->s->blank : ring_row(s, y + t) + from;
+        weigh(sum, at + r, s->ky->w, r, n);
+        v = sum;
+    }
+    if (s->out)
+        narrow(s->out->px + (size_t) y * s->out->stride + s->x + from, v, n);
+    else
+        memcpy(plane_row(s->b->p, y) + s->x + from, v, 2 * n);
+}
+
+INLINE int run_end(const bool *same, int i, int blocks)
+{
+    int end = i + 1;
+    while (end < blocks && same[end] == same[i])
+        end++;
+    return end;
+}
+
+INLINE int span(const struct strip *s, int from, int to)
+{
+    return (to * BLOCK < s->n ? to * BLOCK : s->n) - from * BLOCK;
+}
+
+INLINE void filter_row(struct strip *s, int y)
+{
+    uint16_t *d = ring_row(s, y);
+    if (!s->track) {
+        across(s, d, source_row(s, y), 0, s->n);
+        return;
+    }
+    bool same[STRIP / BLOCK + 2];
+    int moved = 0;
+    compare_above(s, y, same, s->blocks + 2);
+    for (int i = 0; i < s->blocks; i++) {
+        same[i] = same[i] && same[i + 1] && same[i + 2];
+        s->runs[i] = same[i] ? s->runs[i] + 1 : 1;
+        moved += !same[i];
+    }
+    const uint16_t *line = moved ? source_row(s, y) : NULL;
+    for (int i = 0, end; i < s->blocks; i = end) {
+        end = run_end(same, i, s->blocks);
+        if (same[i])
+            memcpy(d + i * BLOCK, ring_row(s, y - 1) + i * BLOCK, 2 * span(s, i, end));
+        else
+            across(s, d, line, i * BLOCK, span(s, i, end));
+    }
+}
+
+INLINE void finish_row(const struct strip *s, int y)
+{
+    int r = s->ky->r;
+    if (!s->track) {
+        down(s, y, 0, s->n, false);
+        return;
+    }
+    bool still[STRIP / BLOCK], inside = y >= r && y + r < s->h;
+    for (int i = 0; i < s->blocks; i++)
+        still[i] = inside && s->runs[i] > 2 * r;
+    for (int i = 0, end; i < s->blocks; i = end) {
+        end = run_end(still, i, s->blocks);
+        down(s, y, i * BLOCK, span(s, i, end), still[i]);
+    }
+}
+
+SIMD static void filter_strip(struct strip *s)
+{
+    int r = s->ky->r;
+    for (int y = 0; y < s->h + r; y++) {
+        if (y < s->h)
+            filter_row(s, y);
+        else
+            memset(s->runs, 0, sizeof(s->runs));
+        if (y >= r)
+            finish_row(s, y - r);
+    }
+}
+
+static bool convolve(struct blur *b, const struct image *in, double var_x, double var_y,
+                     struct ba_bitmap *out)
+{
+    struct kernel kx = {0}, ky = {0};
+    kx.r = var_x >= 1e-3 ? make_kernel(kx.w, var_x) : 0;
+    ky.r = var_y >= 1e-3 ? make_kernel(ky.w, var_y) : 0;
+    int w = in->w, h = in->h;
+    struct ba_scratch *s = b->s;
+    if (!s->ring)
+        s->ring = alloc_aligned((RING + 1) * ROW * sizeof(*s->ring));
+    if (s->n_blank < ROW) {
+        free(s->blank);
+        s->blank = calloc(ROW, 2);
+        s->n_blank = s->blank ? ROW : 0;
+    }
+    if (!s->ring || !s->blank || (!out && !plane_size(b->p, w, h)))
         return false;
-    if (blocks < 4) {
-        for (int y = 0; y < h; y++)
-            convolve_span(b, &k, y, 0, w, vertical);
-        swap_planes(b);
-        return true;
+    struct strip strip = {
+        .b = b, .in = in, .kx = &kx, .ky = &ky, .out = out,
+        .ring = s->ring, .line = s->ring + RING * ROW,
+        .w = w, .h = h, .track = (size_t) w * h >= TRACK_FROM,
+    };
+    for (; strip.x < w; strip.x += STRIP) {
+        strip.n = w - strip.x < STRIP ? w - strip.x : STRIP;
+        strip.blocks = (strip.n + BLOCK - 1) / BLOCK;
+        filter_strip(&strip);
     }
-    if (!flat_room(b->s, (size_t) blocks * (h + 1), 2 * blocks))
-        return false;
-    uint16_t *flat = b->s->flat;
-    int *runs = b->s->runs;
-    bool *even = (bool *) (runs + blocks);
-    memset(runs, 0, blocks * sizeof(*runs));
-    for (int y = 0; y < h; y++)
-        find_flat(flat + (size_t) y * blocks, plane_row(b->p, y), w);
-    for (int y = 0; !vertical && y < h; y++) {
-        const uint16_t *f = flat + (size_t) y * blocks;
-        for (int i = 0; i < blocks; i++) {
-            uint16_t before = i ? f[i - 1] : 0, after = i + 1 < blocks ? f[i + 1] : 0;
-            bool narrow_next = i + 2 == blocks && w % BLOCK && w % BLOCK < k.r;
-            even[i] = f[i] != UNEVEN && before == f[i] && after == f[i] &&
-                      (!narrow_next || !f[i]);
-        }
-        convolve_row(b, &k, y, false, f, even);
-    }
-    for (int y = 0, seen = 0; vertical && y < h; y++) {
-        for (; seen < h && seen <= y + k.r; seen++) {
-            const uint16_t *f = flat + (size_t) seen * blocks;
-            for (int i = 0; i < blocks; i++) {
-                bool same = seen && f[i] != UNEVEN && f[i] == f[i - blocks];
-                runs[i] = f[i] == UNEVEN ? 0 : same ? runs[i] + 1 : 1;
-            }
-        }
-        bool inside = y >= k.r && y + k.r < h;
-        for (int i = 0; i < blocks; i++)
-            even[i] = inside && runs[i] > 2 * k.r;
-        convolve_row(b, &k, y, true, flat + (size_t) y * blocks, even);
-    }
-    swap_planes(b);
     return true;
 }
 
-static bool soften(struct blur *b)
+SIMD static void store(struct ba_bitmap *out, const struct ba_plane *p)
+{
+    for (int y = 0; y < out->h; y++)
+        narrow(out->px + (size_t) y * out->stride, plane_row(p, y), out->w);
+}
+
+SIMD static bool soften(struct blur *b)
 {
     int w = b->p->w, h = b->p->h;
     if (!next_plane(b, w, h))
@@ -721,62 +1039,77 @@ static int pick_level(double *var)
     while (level < 10 && *var >= BLUR_KEEP * (1 << 2 * (level + 1)))
         level++;
     double scale = 1 << 2 * level;
-    *var = (*var - 0.5 * (scale - 1)) / scale;
+    *var = (*var - (scale - 1) / 3) / scale;
     return level;
 }
 
-bool ba_bitmap_blur(struct ba_scratch *s, struct ba_bitmap *b, double var_x, double var_y,
-                    int be)
+struct ba_soft ba_soft(double var_x, double var_y, int be)
 {
-    if (!b->px || (var_x < 1e-3 && var_y < 1e-3 && !be))
-        return true;
-    int passes = be;
+    struct ba_soft s = {.passes = be > 4 ? 0 : be};
     if (be > 4) {
         var_x += be * 0.5;
         var_y += be * 0.5;
-        passes = 0;
     }
-    int pad_x = ceil(3 * sqrt(var_x)) + passes, pad_y = ceil(3 * sqrt(var_y)) + passes;
-    int lx = pick_level(&var_x), ly = pick_level(&var_y);
-    pad_x += lx ? 1 << lx : 0;
-    pad_y += ly ? 1 << ly : 0;
+    s.on = var_x >= 1e-3 || var_y >= 1e-3 || be;
+    s.level_x = pick_level(&var_x);
+    s.level_y = pick_level(&var_y);
+    s.var_x = var_x;
+    s.var_y = var_y;
+    return s;
+}
 
+SIMD static void scale_by(float *v, float k, int n)
+{
+    for (int i = 0; i < n; i++)
+        v[i] *= k;
+}
+
+bool ba_raster_soft(struct ba_scratch *s, struct ba_bitmap *b, struct ba_rect crop,
+                    const struct ba_soft *soft)
+{
+    int lx = soft->level_x, ly = soft->level_y;
+    if (lx)
+        scale_by(s->path.x, 1.0f / (1 << lx), s->path.n);
+    if (ly)
+        scale_by(s->path.y, 1.0f / (1 << ly), s->path.n);
+    crop.x0 = crop.x0 >> lx;
+    crop.y0 = crop.y0 >> ly;
+    crop.x1 = (crop.x1 + (1 << lx) - 1) >> lx;
+    crop.y1 = (crop.y1 + (1 << ly) - 1) >> ly;
+    return ba_raster(s, b, crop);
+}
+
+bool ba_bitmap_blur(struct ba_scratch *s, struct ba_bitmap *b, const struct ba_soft *soft)
+{
+    if (!b->px || !soft->on)
+        return true;
+    int lx = soft->level_x, ly = soft->level_y, passes = soft->passes;
+    double var_x = soft->var_x, var_y = soft->var_y;
+    int pad_x = ceil(3 * sqrt(var_x)) + (lx ? 1 : passes);
+    int pad_y = ceil(3 * sqrt(var_y)) + (ly ? 1 : passes);
     struct blur blur = {s, &s->planes[0], &s->planes[1]};
-    if (!plane_size(blur.p, align_up(b->w + 2 * pad_x, 1 << lx),
-                    align_up(b->h + 2 * pad_y, 1 << ly)))
+    struct image in = {b, pad_x, pad_y, b->w + 2 * pad_x, b->h + 2 * pad_y};
+    struct ba_bitmap out;
+    if (in.w > INT32_MAX >> lx || in.h > INT32_MAX >> ly ||
+        !ba_bitmap_alloc(&out, (b->x - pad_x) * (1 << lx), (b->y - pad_y) * (1 << ly),
+                         in.w << lx, in.h << ly))
         return false;
-    for (int y = 0; y < blur.p->h; y++) {
-        uint16_t *d = plane_row(blur.p, y);
-        if (y < pad_y || y >= pad_y + b->h) {
-            memset(d, 0, blur.p->w * 2);
-            continue;
-        }
-        memset(d, 0, pad_x * 2);
-        widen(d + pad_x, b->px + (size_t) (y - pad_y) * b->stride, b->w);
-        memset(d + pad_x + b->w, 0, (blur.p->w - pad_x - b->w) * 2);
-    }
-
-    bool ok = true;
-    for (int i = 0; i < ly; i++)
-        ok = ok && shrink(&blur, true);
-    for (int i = 0; i < lx; i++)
-        ok = ok && shrink(&blur, false);
-    if (var_x >= 1e-3)
-        ok = ok && convolve(&blur, var_x, false);
-    if (var_y >= 1e-3)
-        ok = ok && convolve(&blur, var_y, true);
-    for (int i = 0; i < lx; i++)
-        ok = ok && grow(&blur, false);
-    for (int i = 0; i < ly; i++)
-        ok = ok && grow(&blur, true);
+    bool direct = !lx && !ly && !passes, joint = lx && ly && !passes;
+    bool ok = convolve(&blur, &in, var_x, var_y, direct ? &out : NULL);
+    for (int i = joint; i < lx; i++)
+        ok = ok && grow_across(&blur);
+    for (int i = joint; i < ly; i++)
+        ok = ok && grow_down(&blur);
     for (int i = 0; i < passes; i++)
         ok = ok && soften(&blur);
-
-    struct ba_bitmap out;
-    if (!ok || !ba_bitmap_alloc(&out, b->x - pad_x, b->y - pad_y, blur.p->w, blur.p->h))
+    if (joint)
+        ok = ok && grow_out(&blur, &out);
+    else if (ok && !direct)
+        store(&out, blur.p);
+    if (!ok) {
+        ba_bitmap_free(&out);
         return false;
-    for (int y = 0; y < out.h; y++)
-        narrow(out.px + (size_t) y * out.stride, plane_row(blur.p, y), out.w);
+    }
     ba_bitmap_free(b);
     *b = out;
     return true;
@@ -790,7 +1123,6 @@ void ba_scratch_free(struct ba_scratch *s)
     free(s->planes[0].px);
     free(s->planes[1].px);
     free(s->blank);
-    free(s->flat);
-    free(s->runs);
+    free(s->ring);
     free(s->pts);
 }
