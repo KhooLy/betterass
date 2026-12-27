@@ -143,10 +143,10 @@ static size_t sweep(struct ba_map *map, uint32_t now, uint32_t age)
     return total;
 }
 
-size_t ba_map_tidy(struct ba_map *map, uint32_t now, uint32_t age)
+size_t ba_map_tidy(struct ba_map *map, uint32_t now, uint32_t age, uint32_t share)
 {
     size_t freed = 0;
-    for (uint32_t i = 0; i < map->cap / 16; i++) {
+    for (uint32_t i = 0; i < map->cap / share; i++) {
         struct ba_node **link = &map->slots[map->cursor++ & (map->cap - 1)];
         while (*link) {
             struct ba_node *n = *link;

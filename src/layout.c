@@ -351,9 +351,9 @@ static const struct shaped *shaped_run(struct layout *t, int from, int to,
     bool fresh;
     struct shaped *out = ba_map_get(&r->shaped, desk->key.v, sizeof(key) + bytes, r->frame, &fresh);
     if (fresh) {
-        ba_fonts_lock(r->fonts);
+        pthread_mutex_lock(&key.sized->face->lock);
         shape_run(desk, out, &key, text);
-        ba_fonts_unlock(r->fonts);
+        pthread_mutex_unlock(&key.sized->face->lock);
         ba_map_publish(&r->shaped, out);
     }
     return out;
@@ -400,10 +400,10 @@ static bool shape_cells(struct layout *t)
             if (fresh) {
                 struct ba_shape *s = out->shape;
                 s->id = ba_new_id(r);
-                ba_fonts_lock(r->fonts);
+                pthread_mutex_lock(&key.sized->face->lock);
                 s->valid = ba_glyph_outline(key.sized, g->id, r->set.hinting, key.deco,
                                             &s->o, &s->advance);
-                ba_fonts_unlock(r->fonts);
+                pthread_mutex_unlock(&key.sized->face->lock);
                 s->box = ba_outline_cbox(&s->o);
                 ba_map_publish(&r->shapes, s);
             }
@@ -727,7 +727,7 @@ static int32_t fill_edge(struct layout *t, int from, int to, double done)
 
 static void karaoke(struct layout *t)
 {
-    long long now = t->r->now - t->s->event->Start;
+    long long now = t->s->now - t->s->event->Start;
     int32_t timing = 0, skip = 0;
     int effect = FX_NONE, start = -1;
     bool was_reset = false;
@@ -1342,7 +1342,7 @@ static void finish_draw(struct drawer *d)
     struct ba_draw *w = d->cur;
     if (!w)
         return;
-    if (!w->n || !fit_crop(d)) {
+    if (!w->n || desk->ahead || !fit_crop(d)) {
         desk->items.n = w->first;
         desk->draws.n--;
         return;
@@ -1442,6 +1442,10 @@ static void find_clip_mask(struct layout *t, struct ba_sprite *sp)
     if (!shape || !shape->valid)
         return;
     double k = drawing_unit(s->vclip_scale) / 64;
+    if (desk->ahead) {
+        ba_find_lod(desk, shape->id, 0, &shape->o, fmax(s->screen_x * k, s->screen_y * k));
+        return;
+    }
     struct {
         double sx, sy;
         int id, left, top, w, h, pad;
@@ -1462,11 +1466,7 @@ static void find_clip_mask(struct layout *t, struct ba_sprite *sp)
     m->m[0][2] = key.left;
     m->m[1][2] = key.top;
     m->m[2][2] = 1;
-    m->crop = (struct ba_rect) {0, 0, r->width, r->height};
     ba_map_publish(&r->clips, m);
-    struct ba_clip_mask **job = ba_push(&desk->clip_jobs);
-    if (job)
-        *job = m;
 }
 
 bool ba_layout_event(struct ba_eval *s)
@@ -1512,7 +1512,7 @@ bool ba_layout_event(struct ba_eval *s)
     if (!add_draws(&t, &sp, dev))
         return false;
     sp.n = desk->draws.n - sp.first;
-    if (sp.n)
+    if (sp.n || desk->ahead)
         find_clip_mask(&t, &sp);
     if (s->look.border_style == 4) {
         sp.background = true;

@@ -37,6 +37,8 @@ static void *work(void *arg)
     struct worker *self = arg;
     struct ba_pool *p = self->pool;
     unsigned seen = 0;
+    void *volatile arena = malloc(4096);
+    free(arena);
     pthread_mutex_lock(&p->lock);
     while (true) {
         while (!p->quit && p->round == seen)

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <pthread.h>
 #include <hb.h>
 #include <ft2build.h>
 #include FT_FREETYPE_H
@@ -34,6 +35,7 @@ struct ba_sized {
 };
 
 struct ba_face {
+    pthread_mutex_t lock;
     FT_Face ft;
     hb_font_t *hb;
     int uid;

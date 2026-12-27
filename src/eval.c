@@ -174,7 +174,7 @@ static void start_effect(struct ba_eval *s)
         v[n++] = atoi(++p);
 
     struct ba_vec res = ba_layout_res(r);
-    double t = r->now - s->event->Start;
+    double t = s->now - s->event->Start;
     if (!strncmp(fx, "Banner;", 7)) {
         if (n < 1)
             return;
@@ -204,7 +204,7 @@ static double anim_power(struct ba_eval *s, int anim)
         return 1;
     const struct ba_anim *a = &s->prog->anims[anim];
     int32_t t1 = a->t1, t2 = a->t2 ? a->t2 : s->event->Duration;
-    int32_t t = s->r->now - s->event->Start;
+    int32_t t = s->now - s->event->Start;
     if (t < t1) {
         ba_steady(s, t1);
         return 0;
@@ -248,7 +248,7 @@ static int fade_at(struct ba_eval *s, const struct ba_op *op)
         t4 = s->event->Duration;
         t3 = (uint32_t) t4 - t3;
     }
-    long long now = s->r->now - s->event->Start;
+    long long now = s->now - s->event->Start;
     if (now < t1) {
         ba_steady(s, t1);
         return a[0];
@@ -278,7 +278,7 @@ static void place(struct ba_eval *s, double x, double y)
 
 static void place_moving(struct ba_eval *s, const struct ba_op *op)
 {
-    int32_t t1 = op->t1, t2 = op->t2, t = s->r->now - s->event->Start;
+    int32_t t1 = op->t1, t2 = op->t2, t = s->now - s->event->Start;
     if (t1 <= 0 && t2 <= 0) {
         t1 = 0;
         t2 = s->event->Duration;
@@ -528,6 +528,7 @@ bool ba_eval_event(struct ba_eval *s, struct ba_desk *desk, ASS_Event *event,
         .r = r,
         .desk = desk,
         .event = event,
+        .now = desk->ahead ? event->Start : r->now,
         .prog = prog,
         .wrap = r->track->WrapStyle,
         .clip = {0, 0, r->track->PlayResX, r->track->PlayResY},

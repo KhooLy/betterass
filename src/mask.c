@@ -466,17 +466,36 @@ static void clip_job(void *ctx, int i, int worker)
     m->ready = true;
 }
 
-void ba_run_jobs(ASS_Renderer *r)
+void ba_run_shape_jobs(ASS_Renderer *r)
 {
     ba_pool_run(r->pool, stroke_job, r, r->stroke_jobs.n);
     ba_pool_run(r->pool, lod_job, r, r->lod_jobs.n);
+    r->stroke_jobs.n = r->lod_jobs.n = 0;
+}
+
+void ba_run_jobs(ASS_Renderer *r)
+{
+    ba_run_shape_jobs(r);
     ba_pool_run(r->pool, mask_job, r, r->mask_jobs.n);
-    ba_pool_run(r->pool, clip_job, r, r->clip_jobs.n);
     for (int i = 0; i < r->mask_jobs.n; i++)
         r->mask_bytes += mask_size(r->draws.v[r->mask_jobs.v[i]].mask);
+    r->mask_jobs.n = 0;
+}
+
+void ba_run_clip_masks(ASS_Renderer *r)
+{
+    for (int i = 0; i < r->clip_jobs.n; i++) {
+        struct ba_clip_mask *m = r->clip_jobs.v[i];
+        if (m->ready)
+            r->mask_bytes -= clip_size(m);
+        drop_clip(m);
+        m->b = (struct ba_bitmap) {0};
+        m->ready = m->queued = false;
+    }
+    ba_pool_run(r->pool, clip_job, r, r->clip_jobs.n);
     for (int i = 0; i < r->clip_jobs.n; i++)
         r->mask_bytes += clip_size(r->clip_jobs.v[i]);
-    r->stroke_jobs.n = r->lod_jobs.n = r->mask_jobs.n = r->clip_jobs.n = 0;
+    r->clip_jobs.n = 0;
 }
 
 struct ba_clipped *ba_clip_bitmap(ASS_Renderer *r, const struct ba_bitmap *src, uint64_t id,

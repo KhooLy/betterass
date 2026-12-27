@@ -140,31 +140,6 @@ static pl_pass make_pass(pl_gpu gpu, int stage)
     return pass;
 }
 
-ASS_GPU *ass_gpu_create(pl_gpu gpu)
-{
-    pl_fmt fmt = pl_find_named_fmt(gpu, "r8");
-    unsigned caps = PL_FMT_CAP_STORABLE | PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR;
-    if (!gpu->glsl.compute || gpu->glsl.gles || gpu->glsl.version < 430 ||
-        gpu->glsl.max_group_threads < 256 || !fmt || (fmt->caps & caps) != caps ||
-        gpu->limits.max_ssbo_size < MIN_CELLS * 4 ||
-        gpu->limits.max_tex_2d_dim < ATLAS_START)
-        return NULL;
-    ASS_GPU *g = calloc(1, sizeof(*g));
-    if (!g)
-        return NULL;
-    g->gpu = gpu;
-    g->fmt = fmt;
-    for (int i = 0; i < STAGES; i++) {
-        g->passes[i] = make_pass(gpu, i);
-        g->timers[i] = pl_timer_create(gpu);
-        if (!g->passes[i]) {
-            ass_gpu_destroy(g);
-            return NULL;
-        }
-    }
-    return g;
-}
-
 void ass_gpu_destroy(ASS_GPU *g)
 {
     if (!g)
@@ -492,6 +467,36 @@ static bool fit_buffer(ASS_GPU *g, int which, size_t size)
         .memory_type = PL_BUF_MEM_DEVICE,
     });
     return *buf;
+}
+
+ASS_GPU *ass_gpu_create(pl_gpu gpu)
+{
+    pl_fmt fmt = pl_find_named_fmt(gpu, "r8");
+    unsigned caps = PL_FMT_CAP_STORABLE | PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR;
+    if (!gpu->glsl.compute || gpu->glsl.gles || gpu->glsl.version < 430 ||
+        gpu->glsl.max_group_threads < 256 || !fmt || (fmt->caps & caps) != caps ||
+        gpu->limits.max_ssbo_size < MIN_CELLS * 4 ||
+        gpu->limits.max_tex_2d_dim < ATLAS_START)
+        return NULL;
+    ASS_GPU *g = calloc(1, sizeof(*g));
+    if (!g)
+        return NULL;
+    g->gpu = gpu;
+    g->fmt = fmt;
+    for (int i = 0; i < STAGES; i++) {
+        g->passes[i] = make_pass(gpu, i);
+        g->timers[i] = pl_timer_create(gpu);
+        if (!g->passes[i]) {
+            ass_gpu_destroy(g);
+            return NULL;
+        }
+    }
+    g->bufs = g->inputs[0];
+    if (!reset_atlas(g, ATLAS_START) || !fit_buffer(g, CELLS, MIN_CELLS * 4)) {
+        ass_gpu_destroy(g);
+        return NULL;
+    }
+    return g;
 }
 
 static bool send(ASS_GPU *g, int which, const void *data, size_t size)

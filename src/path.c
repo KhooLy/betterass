@@ -43,18 +43,46 @@ bool ba_path_room(struct ba_path *p, int points, int ends)
     return true;
 }
 
-static int farthest(const struct ba_line *v, int a, int b, double *worst)
+#define LANES 8
+
+SIMD static int farthest(const float *restrict x, const float *restrict y, int a, int b,
+                         float *worst)
 {
-    double dx = v[b].x0 - v[a].x0, dy = v[b].y0 - v[a].y0, len = dx * dx + dy * dy;
-    int best = -1;
-    *worst = 0;
-    for (int i = a + 1; i < b; i++) {
-        double px = v[i].x0 - v[a].x0, py = v[i].y0 - v[a].y0;
-        double t = len > 0 ? (px * dx + py * dy) / len : 0;
+    float dx = x[b] - x[a], dy = y[b] - y[a], len = dx * dx + dy * dy;
+    float ux = len > 0 ? dx / len : 0, uy = len > 0 ? dy / len : 0;
+    float far[LANES] = {0};
+    int at[LANES];
+    for (int k = 0; k < LANES; k++)
+        at[k] = -1;
+    int i = a + 1;
+    for (; i + LANES <= b; i += LANES) {
+        for (int k = 0; k < LANES; k++) {
+            float px = x[i + k] - x[a], py = y[i + k] - y[a];
+            float t = px * ux + py * uy;
+            t = t < 0 ? 0 : t;
+            t = t > 1 ? 1 : t;
+            px -= t * dx;
+            py -= t * dy;
+            float d = px * px + py * py;
+            at[k] = d > far[k] ? i + k : at[k];
+            far[k] = d > far[k] ? d : far[k];
+        }
+    }
+    int best = at[0];
+    *worst = far[0];
+    for (int k = 1; k < LANES; k++) {
+        if (far[k] > *worst) {
+            *worst = far[k];
+            best = at[k];
+        }
+    }
+    for (; i < b; i++) {
+        float px = x[i] - x[a], py = y[i] - y[a];
+        float t = px * ux + py * uy;
         t = t < 0 ? 0 : t > 1 ? 1 : t;
         px -= t * dx;
         py -= t * dy;
-        double d = px * px + py * py;
+        float d = px * px + py * py;
         if (d > *worst) {
             *worst = d;
             best = i;
@@ -67,12 +95,13 @@ struct range {
     int a, b;
 };
 
-static void thin(const struct ba_line *v, int n, double tol, uint8_t *keep, struct range *stack)
+static void thin(const float *x, const float *y, int n, float tol, uint8_t *keep,
+                 struct range *stack)
 {
     int far = 0, depth = 0;
-    double reach = 0, worst;
+    float reach = 0, worst;
     for (int i = 1; i < n; i++) {
-        double dx = v[i].x0 - v[0].x0, dy = v[i].y0 - v[0].y0;
+        float dx = x[i] - x[0], dy = y[i] - y[0];
         if (dx * dx + dy * dy > reach) {
             reach = dx * dx + dy * dy;
             far = i;
@@ -83,7 +112,9 @@ static void thin(const struct ba_line *v, int n, double tol, uint8_t *keep, stru
     stack[depth++] = (struct range) {far, n};
     while (depth) {
         struct range s = stack[--depth];
-        int mid = farthest(v, s.a, s.b, &worst);
+        if (s.b - s.a < 2)
+            continue;
+        int mid = farthest(x, y, s.a, s.b, &worst);
         if (mid < 0 || worst <= tol * tol)
             continue;
         keep[mid] = 1;
@@ -92,11 +123,11 @@ static void thin(const struct ba_line *v, int n, double tol, uint8_t *keep, stru
     }
 }
 
-static bool add_contour(struct ba_path *out, struct ba_line *v, int n, double tol,
+static bool add_contour(struct ba_path *out, const float *x, const float *y, int n, float tol,
                         uint8_t *keep, struct range *stack)
 {
     memset(keep, 0, n + 1);
-    thin(v, n, tol, keep, stack);
+    thin(x, y, n, tol, keep, stack);
     int kept = 0;
     for (int i = 0; i < n; i++)
         kept += keep[i];
@@ -107,8 +138,8 @@ static bool add_contour(struct ba_path *out, struct ba_line *v, int n, double to
     for (int i = 0; i < n; i++) {
         if (!keep[i])
             continue;
-        out->x[out->n] = v[i].x0;
-        out->y[out->n++] = v[i].y0;
+        out->x[out->n] = x[i];
+        out->y[out->n++] = y[i];
     }
     out->end[out->n_ends++] = out->n;
     return true;
@@ -122,23 +153,25 @@ bool ba_path_simplify(struct ba_path *out, const struct ba_outline *o, double sc
     bool ok = ba_flatten(&l, o, m, tol / 2);
     uint8_t *keep = malloc(l.n + 2);
     struct range *stack = malloc((l.n + 4) * sizeof(*stack));
-    struct ba_line *v = realloc(l.v, (l.n + 1) * sizeof(*v));
-    if (v)
-        l.v = v;
-    ok = ok && keep && stack && v;
+    float *x = malloc(2 * (l.n + 1) * sizeof(*x)), *y = x + l.n + 1;
+    const struct ba_line *v = l.v;
+    ok = ok && keep && stack && x;
     for (int i = 0, from = 0; ok && i < l.n; i++) {
+        x[i - from] = v[i].x0;
+        y[i - from] = v[i].y0;
         if (i + 1 < l.n && v[i].x1 == v[i + 1].x0 && v[i].y1 == v[i + 1].y0 &&
             (v[i].x1 != v[from].x0 || v[i].y1 != v[from].y0))
             continue;
-        struct ba_line saved = v[i + 1];
-        v[i + 1] = (struct ba_line) {.x0 = v[i].x1, .y0 = v[i].y1};
-        ok = add_contour(out, v + from, i + 1 - from, tol, keep, stack);
-        v[i + 1] = saved;
+        int n = i + 1 - from;
+        x[n] = v[i].x1;
+        y[n] = v[i].y1;
+        ok = add_contour(out, x, y, n, tol, keep, stack);
         from = i + 1;
     }
     free(l.v);
     free(keep);
     free(stack);
+    free(x);
     return ok;
 }
 

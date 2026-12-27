@@ -31,7 +31,7 @@ void *ba_map_get(struct ba_map *map, const void *key, size_t len, uint32_t now,
                  bool *fresh);
 void ba_map_publish(struct ba_map *map, void *value);
 void ba_map_touch(void *value, uint32_t now);
-size_t ba_map_tidy(struct ba_map *map, uint32_t now, uint32_t age);
+size_t ba_map_tidy(struct ba_map *map, uint32_t now, uint32_t age, uint32_t share);
 size_t ba_map_trim(struct ba_map *map, size_t limit, uint32_t now);
 void ba_map_clear(struct ba_map *map);
 void ba_map_free(struct ba_map *map);

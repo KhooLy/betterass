@@ -50,7 +50,7 @@ struct parser_priv {
     uint8_t fields[32];
     int n_fields;
 
-    unsigned generation;
+    uint64_t generation;
     struct ba_unpacker *unpacker;
 };
 

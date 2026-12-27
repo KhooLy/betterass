@@ -55,6 +55,8 @@ struct ba_fonts {
     hb_font_funcs_t *funcs;
 #ifdef BA_FONTCONFIG
     FcConfig *fc;
+    pthread_t sorter;
+    bool has_sorter;
     FcFontSet *fallbacks;
     FcCharSet *fallback_chars;
 #endif
@@ -467,10 +469,9 @@ static void fc_substitutes(struct ba_fonts *f, const char *name, struct names *o
     FcPatternDestroy(pat);
 }
 
-static void fc_load_fallbacks(struct ba_fonts *f)
+static void *sort_fallbacks(void *arg)
 {
-    if (f->fallbacks)
-        return;
+    struct ba_fonts *f = arg;
     FcPattern *pat = FcPatternCreate();
     FcPatternAddString(pat, FC_FAMILY, (FcChar8 *) "sans-serif");
     FcPatternAddBool(pat, FC_OUTLINE, FcTrue);
@@ -482,11 +483,21 @@ static void fc_load_fallbacks(struct ba_fonts *f)
     if (!f->fallbacks)
         f->fallbacks = FcFontSetCreate();
     FcPatternDestroy(pat);
+    return NULL;
+}
+
+static void wait_for_fallbacks(struct ba_fonts *f)
+{
+    if (f->has_sorter)
+        pthread_join(f->sorter, NULL);
+    f->has_sorter = false;
 }
 
 static const char *fc_fallback(struct ba_fonts *f, uint32_t cp)
 {
-    fc_load_fallbacks(f);
+    wait_for_fallbacks(f);
+    if (!f->fallbacks)
+        sort_fallbacks(f);
     if (cp && (!f->fallback_chars || !FcCharSetHasChar(f->fallback_chars, cp)))
         return NULL;
     for (int i = 0; i < f->fallbacks->nfont; i++) {
@@ -651,6 +662,7 @@ static int add_face(struct ba_fonts *f, struct ba_font *font, uint32_t cp)
     }
     pick_charmap(ft);
     fix_metrics(ft);
+    pthread_mutex_init(&face->lock, NULL);
     face->ft = ft;
     face->uid = uid;
     face->vertical = font->vertical;
@@ -700,7 +712,9 @@ int ba_font_glyph(struct ba_fonts *f, struct ba_font *font, uint32_t cp, int *fa
     if (cp < 0x20)
         return 0;
     for (int i = 0; i < font->n_faces; i++) {
+        pthread_mutex_lock(&font->faces[i]->lock);
         int glyph = char_index(font->faces[i]->ft, cp);
+        pthread_mutex_unlock(&font->faces[i]->lock);
         if (glyph) {
             *face = i;
             return glyph;
@@ -711,11 +725,13 @@ int ba_font_glyph(struct ba_fonts *f, struct ba_font *font, uint32_t cp, int *fa
         return 0;
     *face = added;
     FT_Face ft = font->faces[added]->ft;
+    pthread_mutex_lock(&font->faces[added]->lock);
     int glyph = char_index(ft, cp);
     for (int i = 0; !glyph && i < ft->num_charmaps; i++) {
         FT_Set_Charmap(ft, ft->charmaps[i]);
         glyph = char_index(ft, cp);
     }
+    pthread_mutex_unlock(&font->faces[added]->lock);
     return glyph;
 }
 
@@ -897,11 +913,11 @@ struct ba_sized *ba_face_sized(struct ba_fonts *f, struct ba_face *face, double 
     struct ba_sized *s = find_sized(face, size);
     if (s)
         return s;
-    ba_fonts_lock(f);
+    pthread_mutex_lock(&face->lock);
     s = find_sized(face, size);
     if (!s)
         s = add_sized(f, face, size);
-    ba_fonts_unlock(f);
+    pthread_mutex_unlock(&face->lock);
     return s;
 }
 
@@ -1003,6 +1019,7 @@ struct ba_fonts *ba_fonts_create(ASS_Library *lib, FT_Library ft, const char *fa
 #ifdef BA_FONTCONFIG
     if (provider == ASS_FONTPROVIDER_AUTODETECT || provider == ASS_FONTPROVIDER_FONTCONFIG)
         fc_scan(f, config);
+    f->has_sorter = f->fc && !pthread_create(&f->sorter, NULL, sort_fallbacks, f);
 #else
     (void) config;
     (void) provider;
@@ -1019,6 +1036,7 @@ static void free_face(struct ba_face *face)
         free(s);
     }
     hb_font_destroy(face->hb);
+    pthread_mutex_destroy(&face->lock);
     FT_Done_Face(face->ft);
     free(face);
 }
@@ -1027,6 +1045,9 @@ void ba_fonts_free(struct ba_fonts *f)
 {
     if (!f)
         return;
+#ifdef BA_FONTCONFIG
+    wait_for_fallbacks(f);
+#endif
     for (int i = 0; i < f->n_fonts; i++) {
         for (int j = 0; j < f->fonts[i]->n_faces; j++)
             free_face(f->fonts[i]->faces[j]);

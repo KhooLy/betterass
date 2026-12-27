@@ -125,7 +125,7 @@ struct ba_clip_mask {
     double m[3][3];
     struct ba_rect crop;
     uint32_t id;
-    bool ready;
+    bool ready, queued;
 };
 
 struct ba_clipped {
@@ -163,12 +163,12 @@ struct ba_picture {
 
 struct ba_kept {
     ASS_Event event;
-    struct ba_program *prog;
+    struct ba_program **prog;
     struct ba_sprite sprite;
     struct ba_draw *draws;
     int cap;
     long long from, until;
-    uint32_t used;
+    uint32_t used, seen;
     bool live;
 };
 
@@ -178,7 +178,7 @@ struct ba_index {
     const ASS_Track *track;
     const ASS_Event *events;
     int n_events;
-    unsigned generation;
+    uint64_t generation;
     int *order;
     long long *max_end;
     int leaves;
@@ -201,6 +201,7 @@ struct ba_pending {
 
 struct ba_desk {
     ASS_Renderer *r;
+    bool ahead;
     hb_buffer_t *hb;
     BA_VEC(struct ba_look) looks;
     BA_VEC(struct ba_cell) cells;
@@ -219,7 +220,6 @@ struct ba_desk {
     BA_VEC(struct ba_sprite) sprites;
     BA_VEC(struct ba_stroke *) stroke_jobs;
     BA_VEC(struct ba_lod *) lod_jobs;
-    BA_VEC(struct ba_clip_mask *) clip_jobs;
 };
 
 struct ass_renderer {
@@ -273,11 +273,14 @@ struct ass_renderer {
     size_t solid_size;
     bool forget;
 
-    BA_VEC(struct ba_kept) kept;
+    BA_VEC(struct ba_kept *) kept;
+    int kept_cursor;
     uint64_t kept_for, config;
     uint32_t trimmed;
 
     struct ba_index index;
+    int ahead_at, ahead_done;
+    double ahead_until;
     bool stateless, history_dependent;
     unsigned round;
     BA_VEC(struct render_priv) slots;
@@ -288,6 +291,7 @@ struct ba_eval {
     struct ba_desk *desk;
     ASS_Event *event;
     const struct ba_program *prog;
+    long long now;
     ASS_Style *style, mixed;
     struct ba_look look;
     const char *family;
@@ -355,9 +359,11 @@ bool ba_layout_event(struct ba_eval *s);
 struct ba_shape *ba_drawing_shape(struct ba_desk *desk, const char *text, int len);
 struct ba_lod *ba_find_lod(struct ba_desk *desk, uint32_t id, int side,
                            const struct ba_outline *src, double scale);
+void ba_run_shape_jobs(ASS_Renderer *r);
 void ba_run_jobs(ASS_Renderer *r);
 struct ba_clipped *ba_clip_bitmap(ASS_Renderer *r, const struct ba_bitmap *src, uint64_t id,
                                   const struct ba_clip_mask *clip, int dx, int dy,
                                   bool inverse);
+void ba_run_clip_masks(ASS_Renderer *r);
 void ba_run_clips(ASS_Renderer *r);
 void ba_mask_maps(ASS_Renderer *r);

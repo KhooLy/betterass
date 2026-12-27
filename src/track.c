@@ -226,6 +226,12 @@ int ass_alloc_style(ASS_Track *track)
     return track->n_styles++;
 }
 
+static void new_generation(ASS_Track *track)
+{
+    static uint64_t last;
+    track->parser_priv->generation = __atomic_add_fetch(&last, 1, __ATOMIC_RELAXED);
+}
+
 int ass_alloc_event(ASS_Track *track)
 {
     ASS_Event *events = grow_zeroed(track->events, track->n_events,
@@ -234,7 +240,6 @@ int ass_alloc_event(ASS_Track *track)
         return -1;
     track->events = events;
     memset(&events[track->n_events], 0, sizeof(*events));
-    track->parser_priv->generation++;
     return track->n_events++;
 }
 
@@ -253,7 +258,7 @@ void ass_free_event(ASS_Track *track, int eid)
     if (ba_sheet_of(event))
         ba_sheet_drop(track, ba_sheet_of(event));
     free(event->render_priv);
-    track->parser_priv->generation++;
+    new_generation(track);
 }
 
 ASS_Track *ass_new_track(ASS_Library *lib)
@@ -287,6 +292,7 @@ ASS_Track *ass_new_track(ASS_Library *lib)
     };
     if (!style->Name || !style->FontName)
         goto fail;
+    new_generation(track);
     track->parser_priv->check_readorder = true;
     track->parser_priv->prune_delay = -1;
     track->parser_priv->prune_next = LLONG_MAX;
