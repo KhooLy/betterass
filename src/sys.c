@@ -7,9 +7,7 @@
 
 char *ba_strndup(const char *s, size_t n)
 {
-    size_t len = 0;
-    while (len < n && s[len])
-        len++;
+    size_t len = strnlen(s, n);
     char *copy = malloc(len + 1);
     if (!copy)
         return NULL;
