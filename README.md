@@ -41,6 +41,8 @@ meson setup build -Dass-renderer=betterass
 
 mpv then draws subtitles on the GPU with `--vo=gpu-next`. `--sub-ass-gpu=no` keeps everything on the CPU, `yes` always uses the GPU, and `auto` (the default) moves back to the CPU while the GPU is too busy.
 
+`--sub-ass-fast=yes` (`ass_set_fast` in the API) draws moving text from saved copies of its letters. It is off by default because moving text can look slightly different.
+
 ## Benchmarks
 
 Milliseconds per frame, average / 99th percentile, lower is better. A frame at 24 fps has 41.7 ms.
