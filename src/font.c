@@ -967,11 +967,13 @@ struct ba_fonts *ba_fonts_create(ASS_Library *lib, FT_Library ft, const char *fa
     hb_font_funcs_set_glyph_contour_point_func(f->funcs, cb_contour_point, NULL, NULL);
     hb_font_funcs_make_immutable(f->funcs);
 
+    pthread_mutex_lock(&lib->fonts_lock);
     if (!lib->fonts_dir_loaded) {
         load_dir(lib);
         lib->fonts_dir_loaded = true;
     }
     ba_fonts_update(f);
+    pthread_mutex_unlock(&lib->fonts_lock);
 #ifdef BA_FONTCONFIG
     if (provider == ASS_FONTPROVIDER_AUTODETECT || provider == ASS_FONTPROVIDER_FONTCONFIG)
         fc_scan(f, config);

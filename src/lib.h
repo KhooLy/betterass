@@ -1,5 +1,6 @@
 #pragma once
 
+#include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -16,6 +17,7 @@ struct ba_font_blob {
 struct ass_library {
     char *fonts_dir;
     bool fonts_dir_loaded;
+    pthread_mutex_t fonts_lock;
     int extract_fonts;
     char **overrides;
     struct ba_font_blob *fonts;

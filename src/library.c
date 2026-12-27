@@ -52,8 +52,10 @@ int ass_library_version(void)
 ASS_Library *ass_library_init(void)
 {
     ASS_Library *lib = calloc(1, sizeof(*lib));
-    if (lib)
-        lib->msg = print_msg;
+    if (!lib)
+        return NULL;
+    lib->msg = print_msg;
+    pthread_mutex_init(&lib->fonts_lock, NULL);
     return lib;
 }
 
@@ -64,6 +66,7 @@ void ass_library_done(ASS_Library *lib)
     ass_set_fonts_dir(lib, NULL);
     ass_set_style_overrides(lib, NULL);
     ass_clear_fonts(lib);
+    pthread_mutex_destroy(&lib->fonts_lock);
     free(lib);
 }
 
