@@ -1,0 +1,851 @@
+#include <limits.h>
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "render.h"
+
+#define SHAPE_LIMIT 20000
+#define MASK_LIMIT ((size_t) 160 << 20)
+#define INDEX_FROM 2048
+
+bool ba_vec_reserve(void *vec, int n, size_t size)
+{
+    BA_VEC(char) *v = vec;
+    if (n <= v->cap)
+        return true;
+    int cap = v->cap * 2 > n ? v->cap * 2 : n < 16 ? 16 : n;
+    char *p = realloc(v->v, cap * size);
+    if (!p)
+        return false;
+    v->v = p;
+    v->cap = cap;
+    return true;
+}
+
+static struct ba_program *program_of(ASS_Renderer *r, const ASS_Event *event)
+{
+    bool fresh;
+    struct ba_program **slot = ba_map_get(&r->programs, event->Text, strlen(event->Text),
+                                          r->frame, &fresh);
+    if (fresh)
+        *slot = ba_compile(event->Text);
+    return slot ? *slot : NULL;
+}
+
+static bool positioned(ASS_Renderer *r, const ASS_Event *event)
+{
+    struct ba_program *p = event->Text ? program_of(r, event) : NULL;
+    for (uint32_t i = 0; p && i < p->n_ops; i++) {
+        if (p->ops[i].code >= OP_POS && p->ops[i].code <= OP_ORG)
+            return true;
+    }
+    return false;
+}
+
+struct by_start {
+    long long start;
+    int i;
+};
+
+static int cmp_start(const void *a, const void *b)
+{
+    const struct by_start *x = a, *y = b;
+    if (x->start != y->start)
+        return x->start < y->start ? -1 : 1;
+    return x->i - y->i;
+}
+
+static long long event_end(const ASS_Event *e)
+{
+    return e->Start + e->Duration;
+}
+
+static bool index_events(ASS_Renderer *r)
+{
+    ASS_Track *t = r->track;
+    struct ba_index *x = &r->index;
+    if (t->n_events < INDEX_FROM)
+        return false;
+    if (x->order && x->track == t && x->events == t->events && x->n_events == t->n_events &&
+        x->generation == t->parser_priv->generation)
+        return true;
+    free(x->order);
+    free(x->max_end);
+    *x = (struct ba_index) {t, t->events, t->n_events, t->parser_priv->generation};
+    x->leaves = 1;
+    while (x->leaves < t->n_events)
+        x->leaves *= 2;
+    struct by_start *sorted = malloc(t->n_events * sizeof(*sorted));
+    x->order = malloc(t->n_events * sizeof(*x->order));
+    x->max_end = malloc(2 * (size_t) x->leaves * sizeof(*x->max_end));
+    if (!sorted || !x->order || !x->max_end) {
+        free(sorted);
+        free(x->order);
+        x->order = NULL;
+        return false;
+    }
+    for (int i = 0; i < t->n_events; i++)
+        sorted[i] = (struct by_start) {t->events[i].Start, i};
+    qsort(sorted, t->n_events, sizeof(*sorted), cmp_start);
+    for (int i = 0; i < x->leaves; i++) {
+        if (i < t->n_events)
+            x->order[i] = sorted[i].i;
+        x->max_end[x->leaves + i] = i < t->n_events ?
+                                    event_end(&t->events[sorted[i].i]) : LLONG_MIN;
+    }
+    for (int i = x->leaves - 1; i > 0; i--) {
+        long long a = x->max_end[2 * i], b = x->max_end[2 * i + 1];
+        x->max_end[i] = a > b ? a : b;
+    }
+    free(sorted);
+    return true;
+}
+
+static void collect(ASS_Renderer *r, int node, int from, int size, int end, long long after)
+{
+    const struct ba_index *x = &r->index;
+    if (from >= end || x->max_end[node] <= after)
+        return;
+    if (size == 1) {
+        int *slot = ba_push(&r->active);
+        if (slot)
+            *slot = x->order[from];
+        return;
+    }
+    collect(r, 2 * node, from, size / 2, end, after);
+    collect(r, 2 * node + 1, from + size / 2, size / 2, end, after);
+}
+
+static int started_by(const ASS_Renderer *r, long long now)
+{
+    int lo = 0, hi = r->index.n_events;
+    while (lo < hi) {
+        int mid = (lo + hi) / 2;
+        if (r->track->events[r->index.order[mid]].Start <= now)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+
+static void find_overlapping(ASS_Renderer *r, long long after)
+{
+    ASS_Track *t = r->track;
+    r->active.n = 0;
+    if (index_events(r)) {
+        collect(r, 1, 0, r->index.leaves, started_by(r, r->now), after);
+        return;
+    }
+    for (int i = 0; i < t->n_events; i++) {
+        if (t->events[i].Start > r->now || event_end(&t->events[i]) <= after)
+            continue;
+        int *slot = ba_push(&r->active);
+        if (slot)
+            *slot = i;
+    }
+}
+
+struct pending {
+    int layer, order, i;
+};
+
+static int cmp_pending(const void *a, const void *b)
+{
+    const struct pending *x = a, *y = b;
+    if (x->layer != y->layer)
+        return x->layer < y->layer ? -1 : 1;
+    if (x->order != y->order)
+        return x->order < y->order ? -1 : 1;
+    return x->i - y->i;
+}
+
+static void lay_out_frame(ASS_Renderer *r)
+{
+    find_overlapping(r, r->now);
+    int n = r->active.n;
+    struct pending *list = malloc(n * sizeof(*list) + 1);
+    if (!list)
+        return;
+    for (int i = 0; i < n; i++) {
+        const ASS_Event *e = &r->track->events[r->active.v[i]];
+        list[i] = (struct pending) {e->Layer, e->ReadOrder, r->active.v[i]};
+    }
+    qsort(list, n, sizeof(*list), cmp_pending);
+    for (int i = 0; i < n; i++) {
+        ASS_Event *e = &r->track->events[list[i].i];
+        if (!e->Text || e->Style < 0 || e->Style >= r->track->n_styles)
+            continue;
+        const struct ba_program *prog = program_of(r, e);
+        struct ba_eval state;
+        if (prog && ba_eval_event(&state, r, e, prog))
+            ba_layout_event(r, &state);
+    }
+    free(list);
+}
+
+static struct render_priv *slot_of(ASS_Renderer *r, ASS_Event *event)
+{
+    struct render_priv *slot;
+    if (r->stateless) {
+        int n = r->track->n_events, had = r->slots.n;
+        if (had < n) {
+            if (!ba_vec_reserve(&r->slots, n, sizeof(*r->slots.v)))
+                return NULL;
+            memset(r->slots.v + had, 0, (n - had) * sizeof(*r->slots.v));
+            r->slots.n = n;
+        }
+        slot = &r->slots.v[event - r->track->events];
+    } else {
+        if (!event->render_priv)
+            event->render_priv = calloc(1, sizeof(*event->render_priv));
+        slot = event->render_priv;
+    }
+    if (slot && slot->round != r->round)
+        *slot = (struct render_priv) {.round = r->round};
+    return slot;
+}
+
+static bool shares_history(ASS_Renderer *r, const ASS_Event *event)
+{
+    if (!r->stateless)
+        return true;
+    find_overlapping(r, event->Start);
+    for (int i = 0; i < r->active.n; i++) {
+        const ASS_Event *other = &r->track->events[r->active.v[i]];
+        if (other != event && other->Layer == event->Layer && !positioned(r, other))
+            return true;
+    }
+    return false;
+}
+
+static bool crosses(const struct ba_rect *a, const struct ba_rect *b)
+{
+    return a->y0 < b->y1 && b->y0 < a->y1 && a->x0 < b->x1 && b->x0 < a->x1;
+}
+
+static void keep_sorted(struct ba_rect *used, int *n, struct ba_rect s)
+{
+    int i = (*n)++;
+    for (; i > 0 && used[i - 1].y0 > s.y0; i--)
+        used[i] = used[i - 1];
+    used[i] = s;
+}
+
+static struct ba_rect sprite_rect(int top, int height, int left, int width)
+{
+    return (struct ba_rect) {.x0 = left, .y0 = top, .x1 = left + width, .y1 = top + height};
+}
+
+static void move_sprite(struct ba_sprite *sp, int shift)
+{
+    sp->shift += shift;
+    sp->top += shift;
+}
+
+static int free_shift(const struct ba_rect *used, int n, struct ba_rect s, int dir)
+{
+    int shift = 0;
+    for (int k = 0; k < n; k++) {
+        const struct ba_rect *u = &used[dir == 1 ? k : n - 1 - k];
+        if (s.y1 + shift <= u->y0 || s.y0 + shift >= u->y1 || s.x1 <= u->x0 || s.x0 >= u->x1)
+            continue;
+        shift = dir == 1 ? u->y1 - s.y0 : u->y0 - s.y1;
+    }
+    return shift;
+}
+
+static void separate(ASS_Renderer *r, struct ba_sprite *sp, int n)
+{
+    struct ba_rect *used = malloc(n * sizeof(*used));
+    int n_used = 0;
+    if (!used)
+        return;
+    for (int i = 0; i < n; i++) {
+        if (!sp[i].collides || !sp[i].height || !sp[i].width)
+            continue;
+        if (!r->history_dependent)
+            r->history_dependent = shares_history(r, sp[i].event);
+        struct render_priv *slot = slot_of(r, sp[i].event);
+        if (!slot || slot->height <= 0)
+            continue;
+        struct ba_rect s = sprite_rect(slot->top, slot->height, slot->left, slot->width);
+        bool keep = slot->height == sp[i].height;
+        for (int k = 0; keep && k < n_used; k++)
+            keep = !crosses(&s, &used[k]);
+        if (!keep) {
+            slot->top = slot->height = slot->left = slot->width = 0;
+            continue;
+        }
+        keep_sorted(used, &n_used, s);
+        move_sprite(&sp[i], slot->top - sp[i].top);
+    }
+    for (int i = 0; i < n; i++) {
+        if (!sp[i].collides || !sp[i].height || !sp[i].width)
+            continue;
+        struct render_priv *slot = slot_of(r, sp[i].event);
+        if (!slot || slot->height)
+            continue;
+        struct ba_rect s = sprite_rect(sp[i].top, sp[i].height, sp[i].left, sp[i].width);
+        int shift = free_shift(used, n_used, s, sp[i].dir);
+        move_sprite(&sp[i], shift);
+        s.y0 += shift;
+        s.y1 += shift;
+        keep_sorted(used, &n_used, s);
+        slot->top = sp[i].top;
+        slot->height = sp[i].height;
+        slot->left = sp[i].left;
+        slot->width = sp[i].width;
+    }
+    free(used);
+}
+
+static void fix_collisions(ASS_Renderer *r)
+{
+    for (int i = 0, end; i < r->sprites.n; i = end) {
+        int layer = r->sprites.v[i].event->Layer;
+        for (end = i + 1; end < r->sprites.n; end++) {
+            if (r->sprites.v[end].event->Layer != layer)
+                break;
+        }
+        separate(r, &r->sprites.v[i], end - i);
+    }
+}
+
+static void emit(ASS_Renderer *r, const struct ba_sprite *sp, const struct ba_bitmap *b,
+                 struct ba_rect at, uint32_t color, int type, int ox, int oy)
+{
+    if ((color & 0xff) == 0xff || at.x0 >= at.x1)
+        return;
+    int y0 = at.y0 + sp->shift, y1 = at.y1 + sp->shift;
+    if (sp->shift) {
+        y0 = y0 < 0 ? 0 : y0;
+        y1 = y1 > r->height ? r->height : y1;
+    }
+    if (y0 >= y1)
+        return;
+    ASS_Image *img = ba_push(&r->images[r->cur_images]);
+    if (!img)
+        return;
+    size_t row = y0 - sp->shift - oy;
+    *img = (ASS_Image) {
+        .w = at.x1 - at.x0, .h = y1 - y0, .stride = b->stride,
+        .bitmap = b->px + row * b->stride + (at.x0 - ox),
+        .color = color, .dst_x = at.x0, .dst_y = y0, .type = type,
+    };
+}
+
+static void emit_split(ASS_Renderer *r, const struct ba_sprite *sp, const struct ba_bitmap *b,
+                       struct ba_rect at, const uint32_t c[2], int brk, int type, int ox, int oy)
+{
+    struct ba_rect left = at, right = at;
+    if (left.x1 > brk)
+        left.x1 = brk;
+    if (right.x0 < brk)
+        right.x0 = brk;
+    emit(r, sp, b, left, c[0], type, ox, oy);
+    emit(r, sp, b, right, c[1], type, ox, oy);
+}
+
+static struct ba_rect meet(struct ba_rect a, struct ba_rect b)
+{
+    struct ba_rect o = {
+        .x0 = a.x0 > b.x0 ? a.x0 : b.x0, .y0 = a.y0 > b.y0 ? a.y0 : b.y0,
+        .x1 = a.x1 < b.x1 ? a.x1 : b.x1, .y1 = a.y1 < b.y1 ? a.y1 : b.y1,
+    };
+    if (o.y0 >= o.y1)
+        o.x1 = o.x0;
+    return o;
+}
+
+static void draw_bitmap(ASS_Renderer *r, const struct ba_sprite *sp, const struct ba_bitmap *b,
+                        int dx, int dy, const uint32_t c[2], int brk, int type)
+{
+    if (!b->px)
+        return;
+    int x = b->x + dx, y = b->y + dy;
+    struct ba_rect all = {.x0 = x, .y0 = y, .x1 = x + b->w, .y1 = y + b->h};
+    struct ba_rect k = sp->clip;
+    if (!sp->clip_inverse) {
+        emit_split(r, sp, b, meet(all, k), c, brk, type, x, y);
+        return;
+    }
+    struct ba_rect see = {
+        .x0 = r->set.left, .y0 = r->set.top,
+        .x1 = r->set.left + r->content_w, .y1 = r->set.top + r->content_h,
+    };
+    all = meet(all, see);
+    if (all.x0 >= all.x1)
+        return;
+    struct ba_rect hole = meet(all, k);
+    if (hole.x0 >= hole.x1) {
+        emit_split(r, sp, b, all, c, brk, type, x, y);
+        return;
+    }
+    struct ba_rect parts[4] = {all, all, all, all};
+    parts[0].x1 = hole.x0;
+    parts[1].x0 = parts[2].x0 = hole.x0;
+    parts[1].x1 = parts[2].x1 = hole.x1;
+    parts[1].y1 = hole.y0;
+    parts[2].y0 = hole.y1;
+    parts[3].x0 = hole.x1;
+    for (int i = 0; i < 4; i++)
+        emit_split(r, sp, b, parts[i], c, brk, type, x, y);
+}
+
+enum layer { SHADOW, BORDER, FILL };
+
+struct surface {
+    const struct ba_bitmap *b;
+    int dx, dy, id;
+};
+
+static struct surface surface_of(const struct ba_draw *d, enum layer layer)
+{
+    const struct ba_mask *m = d->mask;
+    struct surface s = {.dx = d->x, .dy = d->y};
+    if (layer == SHADOW) {
+        if (!(d->filter.flags & MASK_SHADOW) || (d->c[3] & 0xff) == 0xff)
+            return s;
+        s.b = m->shadow_is_border ? &m->border : m->shadow_is_fill ? &m->fill : &m->shadow;
+        s.id = m->shadow_is_border ? BORDER : m->shadow_is_fill ? FILL : SHADOW;
+        s.dx += m->shadow_dx;
+        s.dy += m->shadow_dy;
+    } else if (layer == BORDER) {
+        if (!(d->filter.flags & MASK_BORDER) || (d->c[2] & 0xff) == 0xff ||
+            (d->effect == FX_KO && !d->brk))
+            return s;
+        s.b = &m->border;
+        s.id = BORDER;
+    } else {
+        s.b = &m->fill;
+        s.id = FILL;
+        if (!d->effect && (d->c[0] & 0xff) == 0xff)
+            s.b = NULL;
+    }
+    if (s.b && !s.b->px)
+        s.b = NULL;
+    return s;
+}
+
+static struct ba_clipped *clip_surface(ASS_Renderer *r, const struct ba_sprite *sp,
+                                       const struct ba_draw *d, const struct surface *s)
+{
+    return ba_clip_bitmap(r, s->b, (uint64_t) d->mask->id << 2 | s->id, sp->vclip,
+                          s->dx, s->dy, sp->vclip_inverse);
+}
+
+static void prepare_clips(ASS_Renderer *r)
+{
+    for (int i = 0; i < r->sprites.n; i++) {
+        const struct ba_sprite *sp = &r->sprites.v[i];
+        for (int k = 0; sp->vclip && k < 3 * sp->n; k++) {
+            const struct ba_draw *d = &r->draws.v[sp->first + k / 3];
+            struct surface s = {0};
+            if (d->mask)
+                s = surface_of(d, k % 3);
+            if (s.b)
+                clip_surface(r, sp, d, &s);
+        }
+    }
+    ba_run_clips(r);
+}
+
+static void draw_layer(ASS_Renderer *r, const struct ba_sprite *sp, enum layer layer)
+{
+    static const int types[] = {IMAGE_TYPE_SHADOW, IMAGE_TYPE_OUTLINE, IMAGE_TYPE_CHARACTER};
+    for (int i = 0; i < sp->n; i++) {
+        const struct ba_draw *d = &r->draws.v[sp->first + i];
+        if (!d->mask)
+            continue;
+        struct surface s = surface_of(d, layer);
+        if (!s.b)
+            continue;
+        uint32_t c[2] = {d->c[3], d->c[3]};
+        int brk = INT_MAX;
+        if (layer == BORDER)
+            c[0] = c[1] = d->c[2];
+        if (layer == FILL) {
+            c[0] = d->c[0];
+            c[1] = d->c[1];
+            if (d->effect == FX_KF)
+                brk = d->brk;
+            else if (d->effect && !d->brk)
+                brk = INT_MIN;
+        }
+        if (sp->vclip) {
+            const struct ba_clipped *clip = clip_surface(r, sp, d, &s);
+            if (!clip || !clip->ready)
+                continue;
+            s.b = &clip->b;
+        }
+        draw_bitmap(r, sp, s.b, s.dx, s.dy, c, brk, types[layer]);
+    }
+}
+
+static int clamp_to(int v, int hi)
+{
+    return v < 0 ? 0 : v > hi ? hi : v;
+}
+
+static void draw_background(ASS_Renderer *r, const struct ba_sprite *sp)
+{
+    int top = sp->top - sp->shift;
+    struct ba_rect at = {
+        .x0 = clamp_to(sp->left - sp->back_x, r->width),
+        .y0 = clamp_to(top - sp->back_y, r->height),
+        .x1 = clamp_to(sp->left + sp->width + sp->back_x, r->width),
+        .y1 = clamp_to(top + sp->height + sp->back_y, r->height),
+    };
+    size_t need = (size_t) r->width * r->height;
+    if (r->solid_size < need) {
+        free(r->solid);
+        r->solid = malloc(need);
+        r->solid_size = r->solid ? need : 0;
+        if (!r->solid)
+            return;
+        memset(r->solid, 0xff, need);
+        r->forget = true;
+    }
+    struct ba_bitmap b = {.px = r->solid, .stride = r->width};
+    emit(r, sp, &b, at, sp->back_color, IMAGE_TYPE_SHADOW, at.x0, at.y0);
+}
+
+static int compare_frames(const ASS_Renderer *r)
+{
+    const ASS_Image *a = r->images[!r->cur_images].v, *b = r->images[r->cur_images].v;
+    int n = r->images[r->cur_images].n, diff = 0;
+    if (r->forget || n != r->images[!r->cur_images].n)
+        return 2;
+    for (int i = 0; i < n; i++) {
+        if (a[i].w != b[i].w || a[i].h != b[i].h || a[i].stride != b[i].stride ||
+            a[i].color != b[i].color || a[i].bitmap != b[i].bitmap)
+            return 2;
+        if (a[i].dst_x != b[i].dst_x || a[i].dst_y != b[i].dst_y)
+            diff = 1;
+    }
+    return diff;
+}
+
+static void trim_caches(ASS_Renderer *r)
+{
+    if (r->stale) {
+        ba_map_clear(&r->masks);
+        ba_map_clear(&r->clips);
+        ba_map_clear(&r->clipped);
+        ba_map_clear(&r->strokes);
+        ba_map_clear(&r->shapes);
+        ba_map_clear(&r->shaped);
+        r->mask_bytes = 0;
+        r->forget = true;
+        r->stale = false;
+    }
+    if (r->stale_fonts) {
+        ba_map_clear(&r->fonts_by_name);
+        r->stale_fonts = false;
+    }
+    if (r->mask_bytes > r->mask_limit) {
+        r->mask_bytes = ba_map_trim(&r->masks, r->mask_limit / 2, r->frame);
+        r->mask_bytes += ba_map_trim(&r->clips, r->mask_limit / 8, r->frame);
+        r->mask_bytes += ba_map_trim(&r->clipped, r->mask_limit / 4, r->frame);
+    }
+    struct ba_map *small[] = {&r->shapes, &r->strokes, &r->shaped, &r->programs};
+    for (int i = 0; i < 4; i++) {
+        if (small[i]->n > r->shape_limit)
+            ba_map_trim(small[i], r->shape_limit / 2, r->frame);
+    }
+}
+
+static double pixel_aspect(ASS_Renderer *r)
+{
+    const ASS_Track *t = r->track;
+    bool fixed = t->LayoutResX > 0 && t->LayoutResY > 0;
+    if (r->set.par != 0 && !fixed)
+        return r->set.par;
+    if (!fixed && (!r->set.storage_w || !r->set.storage_h))
+        return 1;
+    struct ba_vec res = ba_layout_res(r);
+    return (double) r->content_w / r->content_h / ((double) res.x / res.y);
+}
+
+static bool start_frame(ASS_Renderer *r, ASS_Track *track, long long now)
+{
+    if (r->content_w <= 0 || r->content_h <= 0 || !r->fonts || r->lib != track->library ||
+        !track->n_events)
+        return false;
+    r->track = track;
+    r->now = now;
+    ba_track_defaults(track);
+    if (r->lib->n_fonts != r->n_library_fonts) {
+        ba_fonts_update(r->fonts);
+        r->n_library_fonts = r->lib->n_fonts;
+        r->stale_fonts = true;
+    }
+    if (r->pool_threads != r->threads) {
+        ba_pool_free(r->pool);
+        r->pool = r->threads > 1 ? ba_pool_create(r->threads) : NULL;
+        r->pool_threads = r->threads;
+    }
+    r->par = pixel_aspect(r);
+    if (r->stateless) {
+        r->round++;
+        r->history_dependent = false;
+    }
+    return true;
+}
+
+ASS_Image *ass_render_frame(ASS_Renderer *r, ASS_Track *track, long long now, int *change)
+{
+    r->cur_images = !r->cur_images;
+    r->images[r->cur_images].n = 0;
+    r->frame++;
+    trim_caches(r);
+    if (!start_frame(r, track, now)) {
+        if (change)
+            *change = 2;
+        return NULL;
+    }
+    r->items.n = r->draws.n = r->sprites.n = 0;
+    lay_out_frame(r);
+    fix_collisions(r);
+    ba_run_jobs(r);
+    prepare_clips(r);
+    for (int i = 0; i < r->sprites.n; i++) {
+        const struct ba_sprite *sp = &r->sprites.v[i];
+        if (sp->background)
+            draw_background(r, sp);
+        for (enum layer l = SHADOW; l <= FILL; l++)
+            draw_layer(r, sp, l);
+    }
+    int n = r->images[r->cur_images].n;
+    ASS_Image *img = r->images[r->cur_images].v;
+    for (int i = 0; i + 1 < n; i++)
+        img[i].next = &img[i + 1];
+    if (change)
+        *change = compare_frames(r);
+    r->forget = false;
+    if (track->parser_priv->prune_delay >= 0)
+        ass_prune_events(track, now - track->parser_priv->prune_delay);
+    return n ? img : NULL;
+}
+
+static void reconfigure(ASS_Renderer *r)
+{
+    const struct ba_settings *s = &r->set;
+    r->round++;
+    r->stale = true;
+    r->width = s->frame_w;
+    r->height = s->frame_h;
+    r->content_w = s->frame_w - s->left - s->right;
+    r->content_h = s->frame_h - s->top - s->bottom;
+    long long a = (long long) r->content_w * r->height, b = (long long) r->content_h * r->width;
+    r->fit_w = a >= b ? r->width : (double) a / r->content_h;
+    r->fit_h = a <= b ? r->height : (double) b / r->content_w;
+}
+
+ASS_Renderer *ass_renderer_init(ASS_Library *lib)
+{
+    ASS_Renderer *r = calloc(1, sizeof(*r));
+    if (!r)
+        return NULL;
+    r->lib = lib;
+    r->set.font_scale = 1;
+    r->set.overrides = ASS_OVERRIDE_BIT_SELECTIVE_FONT_SCALE;
+    r->set.shaper = ASS_SHAPING_COMPLEX;
+    r->shape_limit = SHAPE_LIMIT;
+    r->mask_limit = MASK_LIMIT;
+    long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+    r->threads = r->pool_threads = 1;
+    ass_set_threads(r, cpus < 4 ? cpus : 4);
+    ba_mask_maps(r);
+    r->hb = hb_buffer_create();
+    if (FT_Init_FreeType(&r->ft) || !hb_buffer_allocation_successful(r->hb)) {
+        ass_renderer_done(r);
+        return NULL;
+    }
+    return r;
+}
+
+void ass_renderer_done(ASS_Renderer *r)
+{
+    if (!r)
+        return;
+    ba_pool_free(r->pool);
+    struct ba_map *maps[] = {
+        &r->masks, &r->clips, &r->clipped, &r->strokes, &r->shapes, &r->shaped,
+        &r->fonts_by_name, &r->programs,
+    };
+    for (size_t i = 0; i < sizeof(maps) / sizeof(maps[0]); i++)
+        ba_map_clear(maps[i]);
+    void *lists[] = {
+        r->looks.v, r->cells.v, r->drawings.v, r->glyphs.v, r->lines.v, r->text.v,
+        r->levels.v, r->bidi.v, r->order.v, r->breaks.v, r->key.v, r->items.v, r->draws.v,
+        r->sprites.v, r->stroke_jobs.v, r->mask_jobs.v, r->clip_jobs.v, r->cut_jobs.v,
+        r->active.v, r->images[0].v, r->images[1].v, r->slots.v, r->solid,
+        r->index.order, r->index.max_end, r->user_style.FontName,
+    };
+    for (size_t i = 0; i < sizeof(lists) / sizeof(lists[0]); i++)
+        free(lists[i]);
+    if (r->fonts)
+        ba_fonts_free(r->fonts);
+    hb_buffer_destroy(r->hb);
+    if (r->ft)
+        FT_Done_FreeType(r->ft);
+    free(r);
+}
+
+#define SET(field, value) do {      \
+        if ((field) == (value))     \
+            return;                 \
+        (field) = (value);          \
+        reconfigure(r);             \
+    } while (0)
+
+static bool set_size(int *w, int *h, int new_w, int new_h)
+{
+    if (new_w <= 0 || new_h <= 0 || new_w > INT_MAX / new_h)
+        new_w = new_h = 0;
+    bool changed = *w != new_w || *h != new_h;
+    *w = new_w;
+    *h = new_h;
+    return changed;
+}
+
+void ass_set_frame_size(ASS_Renderer *r, int w, int h)
+{
+    if (set_size(&r->set.frame_w, &r->set.frame_h, w, h))
+        reconfigure(r);
+}
+
+void ass_set_storage_size(ASS_Renderer *r, int w, int h)
+{
+    if (set_size(&r->set.storage_w, &r->set.storage_h, w, h))
+        reconfigure(r);
+}
+
+void ass_set_shaper(ASS_Renderer *r, ASS_ShapingLevel level)
+{
+    r->set.shaper = level == ASS_SHAPING_SIMPLE ? level : ASS_SHAPING_COMPLEX;
+}
+
+void ass_set_margins(ASS_Renderer *r, int top, int bottom, int left, int right)
+{
+    struct ba_settings *s = &r->set;
+    if (s->top == top && s->bottom == bottom && s->left == left && s->right == right)
+        return;
+    s->top = top;
+    s->bottom = bottom;
+    s->left = left;
+    s->right = right;
+    reconfigure(r);
+}
+
+void ass_set_use_margins(ASS_Renderer *r, int use)
+{
+    r->set.use_margins = use;
+}
+
+void ass_set_pixel_aspect(ASS_Renderer *r, double par)
+{
+    SET(r->set.par, par < 0 ? 0 : par);
+}
+
+void ass_set_aspect_ratio(ASS_Renderer *r, double dar, double sar)
+{
+    ass_set_pixel_aspect(r, dar / sar);
+}
+
+void ass_set_font_scale(ASS_Renderer *r, double scale)
+{
+    SET(r->set.font_scale, scale);
+}
+
+void ass_set_hinting(ASS_Renderer *r, ASS_Hinting hinting)
+{
+    SET(r->set.hinting, hinting);
+}
+
+void ass_set_line_spacing(ASS_Renderer *r, double spacing)
+{
+    r->set.line_spacing = spacing;
+}
+
+void ass_set_line_position(ASS_Renderer *r, double position)
+{
+    SET(r->set.line_position, position);
+}
+
+void ass_set_selective_style_override_enabled(ASS_Renderer *r, int bits)
+{
+    SET(r->set.overrides, bits);
+}
+
+void ass_set_selective_style_override(ASS_Renderer *r, ASS_Style *style)
+{
+    char *name = style->FontName ? strdup(style->FontName) : NULL;
+    free(r->user_style.FontName);
+    r->user_style = *style;
+    r->user_style.FontName = name;
+    reconfigure(r);
+}
+
+void ass_set_fonts(ASS_Renderer *r, const char *path, const char *family, int provider,
+                   const char *config, int update)
+{
+    (void) update;
+    reconfigure(r);
+    ba_map_clear(&r->fonts_by_name);
+    ba_map_clear(&r->shapes);
+    ba_map_clear(&r->shaped);
+    if (r->fonts)
+        ba_fonts_free(r->fonts);
+    r->fonts = ba_fonts_create(r->lib, r->ft, family, path, config, provider);
+    r->n_library_fonts = r->lib->n_fonts;
+}
+
+int ass_fonts_update(ASS_Renderer *r)
+{
+    (void) r;
+    return 1;
+}
+
+void ass_set_cache_limits(ASS_Renderer *r, int glyphs, int megabytes)
+{
+    r->shape_limit = glyphs > 0 ? glyphs : SHAPE_LIMIT;
+    r->mask_limit = megabytes > 0 ? (size_t) megabytes << 20 : MASK_LIMIT;
+}
+
+void ass_set_stateless(ASS_Renderer *r, int stateless)
+{
+    r->stateless = stateless;
+}
+
+int ass_frame_history_dependent(ASS_Renderer *r)
+{
+    return r->history_dependent;
+}
+
+void ass_set_threads(ASS_Renderer *r, int threads)
+{
+    r->threads = threads < 1 ? 1 : threads > 64 ? 64 : threads;
+}
+
+void ass_get_available_font_providers(ASS_Library *lib, ASS_DefaultFontProvider **out,
+                                      size_t *n)
+{
+    (void) lib;
+    static const ASS_DefaultFontProvider list[] = {
+        ASS_FONTPROVIDER_NONE, ASS_FONTPROVIDER_AUTODETECT,
+#ifdef BA_FONTCONFIG
+        ASS_FONTPROVIDER_FONTCONFIG,
+#endif
+    };
+    *n = sizeof(list) / sizeof(list[0]);
+    *out = malloc(sizeof(list));
+    if (*out)
+        memcpy(*out, list, sizeof(list));
+    else
+        *n = SIZE_MAX;
+}

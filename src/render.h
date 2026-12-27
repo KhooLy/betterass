@@ -1,0 +1,277 @@
+#pragma once
+
+#include "font.h"
+#include "map.h"
+#include "pool.h"
+#include "raster.h"
+
+enum ba_effect { FX_NONE, FX_K, FX_KF, FX_KO };
+
+enum {
+    EVT_POSITIONED = 1,
+    EVT_HSCROLL = 2,
+    EVT_VSCROLL = 4,
+};
+
+enum {
+    MASK_BORDER = 1,
+    MASK_SHADOW = 2,
+    MASK_BOX = 4,
+    MASK_FILL_IN_SHADOW = 8,
+    MASK_FILL_IN_BORDER = 16,
+};
+
+struct ba_look {
+    struct ba_font *font;
+    double font_size, scale_x, scale_y, hspacing;
+    double border_x, border_y, shadow_x, shadow_y;
+    double frx, fry, frz, fax, fay, blur;
+    uint32_t c[4];
+    int be, border_style, bold, italic, deco;
+    int fade;
+};
+
+struct ba_shape {
+    struct ba_outline o;
+    struct ba_rect box;
+    int32_t advance, asc, desc;
+    uint32_t id;
+    bool valid;
+};
+
+struct ba_stroke {
+    struct ba_outline o[2];
+    const struct ba_shape *src;
+    double sx, sy, bx, by;
+    uint32_t id;
+    bool ready;
+};
+
+struct ba_glyph {
+    struct ba_shape *shape;
+    int32_t ox, oy, ax, ay;
+    int32_t x, y;
+};
+
+struct ba_cell {
+    uint32_t cp;
+    int look, drawing;
+    int face, glyph, run;
+    hb_script_t script;
+    bool skip, trimmed, run_start, reset;
+    uint8_t brk;
+    uint8_t effect;
+    int32_t timing, skip_timing;
+    struct ba_shape *shape;
+    double sx, sy, dy;
+    int first, n;
+    int32_t adv_x, adv_y, x, y;
+    int32_t asc, desc, x0, x1, hsp;
+};
+
+struct ba_drawing {
+    const char *text;
+    int len, scale;
+    double pbo;
+};
+
+struct ba_dline {
+    double asc, desc;
+};
+
+struct ba_item {
+    struct ba_shape *shape;
+    struct ba_stroke *stroke;
+    double fill[3][3], edge[3][3];
+};
+
+struct ba_mask {
+    struct ba_bitmap fill, border, shadow;
+    uint32_t id;
+    bool ready, shadow_is_border, shadow_is_fill;
+    int shadow_dx, shadow_dy;
+};
+
+struct ba_filter {
+    int flags, be, blur_x, blur_y, shadow_x, shadow_y;
+};
+
+struct ba_draw {
+    int first, n;
+    struct ba_filter filter;
+    uint32_t c[4];
+    int effect, brk;
+    int x, y;
+    struct ba_rect crop;
+    struct ba_mask *mask;
+};
+
+struct ba_clip_mask {
+    struct ba_bitmap b;
+    struct ba_shape *shape;
+    double m[3][3];
+    struct ba_rect crop;
+    uint32_t id;
+    bool ready;
+};
+
+struct ba_clipped {
+    struct ba_bitmap b;
+    const struct ba_bitmap *src;
+    const struct ba_clip_mask *clip;
+    int dx, dy;
+    bool inverse, ready;
+};
+
+struct ba_sprite {
+    ASS_Event *event;
+    int first, n;
+    struct ba_rect clip;
+    bool clip_inverse, vclip_inverse, background;
+    struct ba_clip_mask *vclip;
+    int left, top, width, height, shift;
+    int dir;
+    bool collides;
+    uint32_t back_color;
+    int back_x, back_y;
+};
+
+#define BA_VEC(type) struct { type *v; int n, cap; }
+
+struct ba_index {
+    const ASS_Track *track;
+    const ASS_Event *events;
+    int n_events;
+    unsigned generation;
+    int *order;
+    long long *max_end;
+    int leaves;
+};
+
+struct ba_settings {
+    int frame_w, frame_h, storage_w, storage_h;
+    int left, right, top, bottom;
+    int use_margins;
+    double font_scale, line_spacing, line_position, par;
+    ASS_Hinting hinting;
+    ASS_ShapingLevel shaper;
+    int overrides;
+};
+
+struct ass_renderer {
+    ASS_Library *lib;
+    FT_Library ft;
+    struct ba_fonts *fonts;
+    struct ba_settings set;
+    ASS_Style user_style;
+    char *default_family, *default_path;
+
+    int width, height, content_w, content_h;
+    double fit_w, fit_h, par;
+
+    ASS_Track *track;
+    long long now;
+    uint32_t frame;
+    uint32_t next_id;
+
+    struct ba_map shapes, strokes, shaped, masks, clips, clipped, fonts_by_name, programs;
+    size_t mask_limit, mask_bytes;
+    uint32_t shape_limit;
+    bool stale, stale_fonts;
+    int n_library_fonts;
+
+    struct ba_pool *pool;
+    int threads, pool_threads;
+
+    hb_buffer_t *hb;
+    BA_VEC(struct ba_look) looks;
+    BA_VEC(struct ba_cell) cells;
+    BA_VEC(struct ba_drawing) drawings;
+    BA_VEC(struct ba_glyph) glyphs;
+    BA_VEC(struct ba_dline) lines;
+    BA_VEC(uint32_t) text;
+    BA_VEC(int8_t) levels;
+    BA_VEC(uint32_t) bidi;
+    BA_VEC(int) order;
+    BA_VEC(char) breaks;
+    BA_VEC(char) key;
+
+    BA_VEC(struct ba_item) items;
+    BA_VEC(struct ba_draw) draws;
+    BA_VEC(struct ba_sprite) sprites;
+    BA_VEC(struct ba_stroke *) stroke_jobs;
+    BA_VEC(int) mask_jobs;
+    BA_VEC(struct ba_clip_mask *) clip_jobs;
+    BA_VEC(struct ba_clipped *) cut_jobs;
+    BA_VEC(int) active;
+
+    BA_VEC(ASS_Image) images[2];
+    int cur_images;
+    uint8_t *solid;
+    size_t solid_size;
+    bool forget;
+
+    struct ba_index index;
+    bool stateless, history_dependent;
+    unsigned round;
+    BA_VEC(struct render_priv) slots;
+};
+
+struct ba_eval {
+    ASS_Renderer *r;
+    ASS_Event *event;
+    const struct ba_program *prog;
+    ASS_Style *style, mixed;
+    struct ba_look look;
+    const char *family;
+    int family_len;
+
+    int evt, wrap, alignment, justify, encoding;
+    bool explicit, font_scaled, aligned, faded, has_origin, collides;
+    double pos_x, pos_y, org_x, org_y;
+    int clip[4];
+    bool clip_inverse, vclip_inverse;
+    const char *vclip;
+    int vclip_len, vclip_scale;
+    int drawing_scale;
+    double pbo;
+    int effect;
+    int32_t timing, skip_timing;
+    bool reset;
+
+    enum { SCROLL_LR, SCROLL_RL, SCROLL_TB, SCROLL_BT } scroll;
+    double scroll_shift;
+    int scroll_y0, scroll_y1;
+
+    double screen_x, screen_y, border_x, border_y, blur_x, blur_y;
+};
+
+bool ba_vec_reserve(void *vec, int n, size_t size);
+#define ba_push(vec) (ba_vec_reserve(vec, (vec)->n + 1, sizeof(*(vec)->v)) ? \
+                      &(vec)->v[(vec)->n++] : NULL)
+
+static inline int32_t ba_d6(double v)
+{
+    return lrint(v * 64);
+}
+
+static inline uint32_t ba_fade(uint32_t c, int fade)
+{
+    if (fade <= 0)
+        return c;
+    uint32_t a = c & 0xff, b = fade;
+    return (c & 0xffffff00) | (uint8_t) (a - ((uint64_t) a * b + 0x7f) / 0xff + b);
+}
+
+struct ba_vec ba_layout_res(const ASS_Renderer *r);
+bool ba_eval_event(struct ba_eval *s, ASS_Renderer *r, ASS_Event *event,
+                   const struct ba_program *prog);
+bool ba_layout_event(ASS_Renderer *r, struct ba_eval *s);
+
+struct ba_shape *ba_drawing_shape(ASS_Renderer *r, const char *text, int len);
+void ba_run_jobs(ASS_Renderer *r);
+struct ba_clipped *ba_clip_bitmap(ASS_Renderer *r, const struct ba_bitmap *src, uint64_t id,
+                                  const struct ba_clip_mask *clip, int dx, int dy,
+                                  bool inverse);
+void ba_run_clips(ASS_Renderer *r);
+void ba_mask_maps(ASS_Renderer *r);
