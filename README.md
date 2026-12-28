@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.webp" alt="betterass logo" width="320">
+</p>
+
 # betterass
 
 An ASS/SSA subtitle renderer written from scratch. It has libass's API and can stand in for it, but parsing, layout and drawing are new code built for heavy typesetting.
