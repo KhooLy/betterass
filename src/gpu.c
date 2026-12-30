@@ -59,8 +59,8 @@ struct slot {
     bool whole;
 };
 
-struct shelf {
-    int y, h, x;
+struct ledge {
+    int x, y, w;
 };
 
 #define VEC(type) struct { type *v; int n, cap; }
@@ -69,8 +69,8 @@ struct sheet {
     pl_tex tex;
     struct slot *slots;
     int n_slots, cap_slots;
-    VEC(struct shelf) shelves;
-    int bottom, resets;
+    VEC(struct ledge) skyline;
+    int resets;
     VEC(const struct ba_sketch *) fresh;
 };
 
@@ -232,7 +232,7 @@ void ass_gpu_destroy(ASS_GPU *g)
         struct sheet *s = &g->sheets[i];
         pl_tex_destroy(g->gpu, &s->tex);
         free(s->slots);
-        free(s->shelves.v);
+        free(s->skyline.v);
         free(s->fresh.v);
     }
     void *lists[] = {
@@ -276,8 +276,10 @@ static bool reset_sheet(ASS_GPU *g, struct sheet *s, int size)
     bool masks = s == &g->sheets[MASK_SHEET];
     if (s->slots)
         memset(s->slots, 0, s->cap_slots * sizeof(*s->slots));
-    s->n_slots = s->shelves.n = s->fresh.n = 0;
-    s->bottom = masks ? WHITE : 0;
+    s->n_slots = s->skyline.n = s->fresh.n = 0;
+    if (!reserve(&s->skyline, 1, sizeof(*s->skyline.v)))
+        return false;
+    s->skyline.v[s->skyline.n++] = (struct ledge) {0, masks ? WHITE : 0, size};
     if (masks)
         g->blank = true;
     if (s->tex && s->tex->params.w == size)
@@ -298,29 +300,43 @@ static bool reset_sheets(ASS_GPU *g)
 
 static bool place(struct sheet *s, int w, int h, ASS_GPUPlace *at)
 {
-    int size = s->tex->params.w, tall = (h + 7) & ~7;
-    if (h > 256)
-        tall = h;
-    if (w > size)
+    int size = s->tex->params.w, n = s->skyline.n, best = -1, low = size - h + 1;
+    if (!reserve(&s->skyline, n + 1, sizeof(*s->skyline.v)))
         return false;
-    for (int i = 0; i < s->shelves.n; i++) {
-        struct shelf *k = &s->shelves.v[i];
-        if (k->h >= h && k->h <= tall + (tall >> 2) && k->x + w <= size) {
-            *at = (ASS_GPUPlace) {k->x, k->y, w, h};
-            k->x += w;
-            return true;
+    struct ledge *v = s->skyline.v;
+    for (int i = 0; i < n && v[i].x + w <= size; i++) {
+        int y = 0, j = i, right = v[i].x + w;
+        for (; j < n && v[j].x < right && v[j].y < low; j++)
+            y = v[j].y > y ? v[j].y : y;
+        if (j < n && v[j].x < right) {
+            i = j;
+            continue;
         }
+        low = y;
+        best = i;
     }
-    if (s->bottom + h > size)
+    if (best < 0)
         return false;
-    if (s->bottom + tall > size)
-        tall = h;
-    struct shelf *k = PUSH(&s->shelves);
-    if (!k)
-        return false;
-    *k = (struct shelf) {s->bottom, tall, w};
-    *at = (ASS_GPUPlace) {0, s->bottom, w, h};
-    s->bottom += tall;
+    int x = v[best].x, end = best;
+    while (end < n && v[end].x + v[end].w <= x + w)
+        end++;
+    if (end < n && v[end].x < x + w) {
+        v[end].w -= x + w - v[end].x;
+        v[end].x = x + w;
+    }
+    memmove(v + best + 1, v + end, (n - end) * sizeof(*v));
+    v[best] = (struct ledge) {x, low + h, w};
+    n += best + 1 - end;
+    if (best + 1 < n && v[best + 1].y == v[best].y) {
+        v[best].w += v[best + 1].w;
+        memmove(v + best + 1, v + best + 2, (--n - best - 1) * sizeof(*v));
+    }
+    if (best && v[best - 1].y == v[best].y) {
+        v[best - 1].w += v[best].w;
+        memmove(v + best, v + best + 1, (--n - best) * sizeof(*v));
+    }
+    s->skyline.n = n;
+    *at = (ASS_GPUPlace) {x, low, w, h};
     return true;
 }
 
