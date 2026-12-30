@@ -1,17 +1,26 @@
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdlib.h>
+#include <string.h>
 
+#include "crumb.h"
 #include "spare.h"
 #include "sys.h"
 
 #define ALIGN 64
+#define LEAST_LIST 4096
 #define SMALLEST 9
 #define PAGED ((size_t) 1 << 16)
 #define STEPS 4
 #define CLASSES (19 * STEPS)
 #define ROOMIER 3
 #define MOST ((size_t) 96 << 20)
+#define APP_FROM ((size_t) 128 << 10)   // smaller ones are never the app's
+#define LEAST ((size_t) 24 << 20)       // stays for the next heavy scene, on a TV with 1.7 GB
+#define LEAST_SMALL ((size_t) 12 << 20) // the same if the app keeps the large ones
+
+static void *(*app_get)(size_t size);
+static int (*app_give)(void *px, size_t size);
 
 static struct {
     pthread_mutex_t lock;
@@ -38,15 +47,58 @@ static int class_of(size_t size)
     return c;
 }
 
+void ba_spare_source(void *(*get)(size_t size), int (*give)(void *px, size_t size))
+{
+    __atomic_store_n(&app_give, give, __ATOMIC_RELEASE);
+    __atomic_store_n(&app_get, get, __ATOMIC_RELEASE);
+}
+
+// A crumb whose pixels begin on a line of the cache; the byte before them says how far in.
+static void *small_room(size_t size)
+{
+    uint8_t *p = ba_crumb_get(size + ALIGN);
+    if (!p)
+        return NULL;
+    size_t in = ALIGN - (uintptr_t) p % ALIGN;
+    p[in - 1] = in;
+    return p + in;
+}
+
+static void free_small_room(uint8_t *px)
+{
+    ba_crumb_free(px - px[-1]);
+}
+
+void *ba_spare_pages(size_t size, bool ours)
+{
+    void *(*get)(size_t) = __atomic_load_n(&app_get, __ATOMIC_ACQUIRE);
+    void *px = get && !ours ? get(size) : NULL;
+    return px ? px : ba_pages_alloc(size);
+}
+
+void ba_spare_pages_free(void *px, size_t size)
+{
+    int (*give)(void *, size_t) = __atomic_load_n(&app_give, __ATOMIC_ACQUIRE);
+    if (!give || !give(px, size))
+        ba_pages_free(px, size);
+}
+
 static void *get_room(size_t size)
 {
-    return size < PAGED ? ba_aligned_alloc(ALIGN, size) : ba_pages_alloc(size);
+    void *(*get)(size_t) = __atomic_load_n(&app_get, __ATOMIC_ACQUIRE);
+    void *px = get && size >= APP_FROM ? get(size) : NULL;
+    if (px)
+        return px;
+    return size < PAGED ? small_room(size) : ba_pages_alloc(size);
 }
 
 static void free_room(void *px, size_t size)
 {
+    int (*give)(void *, size_t) = __atomic_load_n(&app_give, __ATOMIC_ACQUIRE);
+    if (give && size >= APP_FROM && give(px, size))
+        return;
     if (size < PAGED)
-        ba_aligned_free(px);
+        free_small_room(px);
     else
         ba_pages_free(px, size);
 }
@@ -85,15 +137,30 @@ void ba_spare_close(void)
             spares.list[c] = NULL;
             spares.cap[c] = 0;
         }
+        ba_crumb_trim();
     }
     pthread_mutex_unlock(&spares.lock);
 }
 
+// What nobody took since the last time goes back, except for an amount that a scene
+// after a quiet stretch, or after a jump, would have to have made and cleared anew.
 void ba_spare_tidy(void)
 {
+    bool shared = __atomic_load_n(&app_get, __ATOMIC_ACQUIRE);
+    size_t least = ba_memory_share(shared ? LEAST_SMALL : LEAST);
     pthread_mutex_lock(&spares.lock);
+    size_t kept = 0;
+    for (int c = 0; c < CLASSES; c++)
+        if (!shared || class_size(c) < APP_FROM)
+            kept += spares.n[c] * class_size(c);
     for (int c = 0; c < CLASSES; c++) {
-        release(c, spares.idle[c]);
+        int n = spares.idle[c];
+        if (!shared || class_size(c) < APP_FROM) {
+            size_t over = kept > least ? (kept - least) / class_size(c) : 0;
+            n = (size_t) n > over ? (int) over : n;
+            kept -= n * class_size(c);
+        }
+        release(c, n);
         spares.idle[c] = spares.n[c];
     }
     pthread_mutex_unlock(&spares.lock);
@@ -143,4 +210,22 @@ void ba_spare_put(uint8_t *px, size_t room)
     pthread_mutex_unlock(&spares.lock);
     if (!keep)
         free_room(px, class_size(c));
+}
+
+bool ba_spare_grow(void *list, size_t *room, size_t need, size_t used)
+{
+    if (need <= *room)
+        return true;
+    void **slot = list;
+    size_t got, want = need > 2 * *room ? need : 2 * *room;
+    uint8_t *px = ba_spare_get(want > LEAST_LIST ? want : LEAST_LIST, &got);
+    if (!px)
+        return false;
+    if (used)
+        memcpy(px, *slot, used);
+    if (*slot)
+        ba_spare_put(*slot, *room);
+    *slot = px;
+    *room = got;
+    return true;
 }
