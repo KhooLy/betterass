@@ -235,6 +235,7 @@ static void add_edge(struct band *b, float x0, float y0, float x1, float y1)
 typedef float vec4 __attribute__((vector_size(16)));
 typedef int32_t ivec4 __attribute__((vector_size(16)));
 
+#ifndef BA_NEON
 INLINE vec4 running_sum(vec4 v, vec4 *sum)
 {
     vec4 zero = {0};
@@ -244,6 +245,7 @@ INLINE vec4 running_sum(vec4 v, vec4 *sum)
     *sum = __builtin_shufflevector(v, v, 3, 3, 3, 3);
     return v;
 }
+#endif
 
 INLINE ivec4 coverage(vec4 v)
 {
@@ -1084,10 +1086,12 @@ INLINE void grow_row(uint16_t *restrict d, const uint16_t *restrict s, int n)
     }
 }
 
+#ifndef BA_NEON
 INLINE uint16_t weigh_one(uint16_t v, int16_t w)
 {
     return (((int32_t) (int16_t) v * w >> 14) + 1) >> 1;
 }
+#endif
 
 // Levels are below 1 << 14, so two of them fit in 15 bits. The weights add up to 1 << 15.
 INLINE void weigh(uint16_t *restrict d, const uint16_t *const *at, const int16_t *w, int r, int n)
